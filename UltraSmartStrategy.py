@@ -7,11 +7,10 @@ from typing import Optional, Dict, List, Tuple, Any
 import logging
 
 # === Freqtrade imports ===
-import freqtrade.vendor.qtpylib.indicators as qtpylib
-from freqtrade.strategy import IStrategy
+from technical import qtpylib
+from freqtrade.strategy import IStrategy, stoploss_from_open
 from pandas import DataFrame
 import talib.abstract as ta
-import pandas_ta as pta  # 🔧 Added: pandas_ta for multi-timeframe indicator calculations
 from freqtrade.persistence import Trade
 
 logger = logging.getLogger(__name__)
@@ -85,54 +84,56 @@ class StrategyLogHelper:
 
 # Removed StrategyDecisionLogger class - Simplified logging system
 
-class TradingStyleManager:
-    """Trading style manager - Automatically switch between stable/sideways/aggressive modes based on market conditions"""
+class MarketRegimeManager:
+    """Causal market-regime classifier with conservative regime risk profiles."""
 
     def __init__(self, log_callback=None, verbosity: int = 0):
-        self.current_style = "stable"  # Default stable mode
-        self.style_switch_cooldown = 0
-        self.min_switch_interval = 0.5  # Minimum 30 minutes between switches (improved response speed)
+        self.current_regime = "transition"
+        self.last_switch_time = None
+        self.min_switch_interval = pd.Timedelta(minutes=30)
         self._log_callback = log_callback
         self._verbosity = verbosity
 
-        # === Stable mode configuration ===
-        self.STABLE_CONFIG = {
-            'name': 'Stable Mode',
-            'leverage_range': (1, 4),  # Low leverage for steady growth
-            'position_range': (0.10, 0.25),  # Conservative position: 10-25%
-            'entry_threshold': 6.0,  # Strict entry requirements
-            'risk_per_trade': 0.02,  # Increased risk to 2%
-            'max_trades': 3,         # Increased concurrent trades from 2 to 3
-            'description': 'Conservative and steady, low risk-low return'
+        self.regime_configs = {
+            'bull_trend': {
+                'name': 'Bull trend', 'leverage_range': (1, 2),
+                'position_range': (0.02, 0.06), 'entry_threshold': 0.62,
+                'risk_per_trade': 0.005,
+                'max_loss': 0.04,  # Freqtrade trade-profit ratio trigger, leverage-adjusted for futures
+                'description': 'Trend-following longs; reject countertrend shorts.'
+            },
+            'bear_trend': {
+                'name': 'Bear trend', 'leverage_range': (1, 2),
+                'position_range': (0.02, 0.06), 'entry_threshold': 0.62,
+                'risk_per_trade': 0.005,
+                'max_loss': 0.04,  # Freqtrade trade-profit ratio trigger, leverage-adjusted for futures
+                'description': 'Trend-following shorts; reject countertrend longs.'
+            },
+            'range': {
+                'name': 'Range', 'leverage_range': (1, 1),
+                'position_range': (0.01, 0.04), 'entry_threshold': 0.70,
+                'risk_per_trade': 0.0035,
+                'max_loss': 0.03,  # Freqtrade trade-profit ratio trigger, leverage-adjusted for futures
+                'description': 'Mean-reversion entries only near range extremes.'
+            },
+            'choppy': {
+                'name': 'Choppy / high volatility', 'leverage_range': (1, 1),
+                'position_range': (0.0, 0.0), 'entry_threshold': 0.90,
+                'risk_per_trade': 0.001,
+                'max_loss': 0.02,  # Freqtrade trade-profit ratio trigger, leverage-adjusted for futures
+                'description': 'Stand aside until volatility settles.'
+            },
+            'transition': {
+                'name': 'Transition / uncertain', 'leverage_range': (1, 1),
+                'position_range': (0.02, 0.04), 'entry_threshold': 0.82,
+                'risk_per_trade': 0.0025,
+                'max_loss': 0.025,  # Freqtrade trade-profit ratio trigger, leverage-adjusted for futures
+                'description': 'Require strong confirmation while direction is unclear.'
+            },
         }
 
-        # === Sideways mode configuration ===
-        self.SIDEWAYS_CONFIG = {
-            'name': 'Sideways Mode',
-            'leverage_range': (2, 4),  # Moderate leverage for range trading
-            'position_range': (0.12, 0.25),  # Moderate position: 12-25%
-            'entry_threshold': 5.5,  # Moderate entry requirements
-            'risk_per_trade': 0.025, # Increased risk to 2.5%
-            'max_trades': 3,         # Increased concurrent trades from 2 to 3
-            'description': 'Active in range-bound markets, balanced risk-reward'
-        }
-
-        # === Aggressive mode configuration ===
-        self.AGGRESSIVE_CONFIG = {
-            'name': 'Aggressive Mode',
-            'leverage_range': (5, 8),  # High leverage for strong trends
-            'position_range': (0.15, 0.35),  # Larger position: 15-35%
-            'entry_threshold': 4.0,  # Relaxed entry requirements
-            'risk_per_trade': 0.03,  # Increased risk to 3%
-            'max_trades': 5,         # Increased concurrent trades from 4 to 5
-            'description': 'High risk-high return, capitalize on strong trends'
-        }
-
-        self.style_configs = {
-            'stable': self.STABLE_CONFIG,
-            'sideways': self.SIDEWAYS_CONFIG,
-            'aggressive': self.AGGRESSIVE_CONFIG
-        }
+        # Each pair uses a per-candle regime label; the manager state is for live summaries only.
+        self.regime_switch_cooldown = 0
 
     def _log_message(self, message: str, *, importance: str = "summary") -> None:
         if callable(self._log_callback):
@@ -140,284 +141,146 @@ class TradingStyleManager:
                 self._log_callback(message, importance=importance)
                 return
             except Exception:
-                logger.debug("TradingStyleManager log callback failed, falling back to default logger")
+                logger.debug("MarketRegimeManager log callback failed, falling back to default logger")
         log_level = logging.INFO if importance in ("critical", "summary", "high") else logging.DEBUG
         logger.log(log_level, message)
 
     def get_current_config(self) -> dict:
-        """Get current style configuration"""
-        return self.style_configs[self.current_style]
+        """Return the risk profile for the currently observed regime."""
+        return self.regime_configs[self.current_regime]
 
-    def detect_reversal_warning(self, dataframe: DataFrame) -> Dict[str, Any]:
-        """
-        🚨 Early warning system - Detect trend reversal precursors
+    def classify_dataframe(self, dataframe: DataFrame) -> DataFrame:
+        """Classify each candle using only that candle and earlier observations."""
+        index = dataframe.index
+        if dataframe.empty:
+            return pd.DataFrame({
+                'market_regime': pd.Series(dtype='object', index=index),
+                'regime_confidence': pd.Series(dtype='float64', index=index),
+                'atr_percentile': pd.Series(dtype='float64', index=index),
+            }, index=index)
 
-        Returns warning signals and severity level (0-100)
-        """
-        if dataframe.empty or len(dataframe) < 20:
-            return {'warning_level': 0, 'signals': []}
+        def series(name: str, default: float) -> pd.Series:
+            values = dataframe[name] if name in dataframe.columns else default
+            if not isinstance(values, pd.Series):
+                values = pd.Series(values, index=index)
+            return pd.to_numeric(values, errors='coerce').reindex(index).fillna(default)
 
-        try:
-            current = dataframe.iloc[-1]
-            recent = dataframe.tail(10)
+        close = series('close', 0.0)
+        ema_50 = series('ema_50', 0.0)
+        ema_200 = series('ema_200', 0.0)
+        adx = series('adx', 0.0)
+        atr_p = series('atr_p', 0.02).clip(lower=0.0)
+        atr_percentile = atr_p.rolling(192, min_periods=32).rank(pct=True).fillna(0.5)
+        ema_200_slope = ema_200.pct_change(16).replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
-            warning_signals = []
-            warning_score = 0
+        bull_candidate = (close > ema_50) & (ema_50 > ema_200) & (ema_200_slope > 0) & (adx >= 20)
+        bear_candidate = (close < ema_50) & (ema_50 < ema_200) & (ema_200_slope < 0) & (adx >= 20)
+        bull_confirmed = bull_candidate & bull_candidate.shift(1, fill_value=False)
+        bear_confirmed = bear_candidate & bear_candidate.shift(1, fill_value=False)
+        choppy = (atr_percentile >= 0.92) | (atr_p >= 0.06)
+        ranging = (adx <= 18) & (atr_percentile < 0.92) & ~choppy
 
-            # === 1. Momentum decay detection ===
-            if 'macd' in dataframe.columns and len(dataframe) >= 5:
-                macd_values = dataframe['macd'].tail(5).values
-                # Check for 3 consecutive K lines of momentum decay
-                if len(macd_values) >= 3:
-                    bullish_momentum_decay = all(
-                        macd_values[i] < macd_values[i-1]
-                        for i in range(-3, 0)
-                    ) and macd_values[-1] > 0
+        regime = pd.Series(np.select(
+            [choppy, bull_confirmed, bear_confirmed, ranging],
+            ['choppy', 'bull_trend', 'bear_trend', 'range'],
+            default='transition',
+        ), index=index, dtype='object')
+        trend_confidence = (0.55 + ((adx - 20.0) / 40.0).clip(0, 0.30) + (ema_200_slope.abs() * 10).clip(0, 0.10)).clip(0.55, 0.95)
+        range_confidence = (0.55 + ((18.0 - adx) / 35.0).clip(0, 0.25)).clip(0.55, 0.82)
+        choppy_confidence = (0.85 + ((atr_percentile - 0.92) * 0.8).clip(0, 0.13)).clip(0.85, 0.98)
+        confidence = pd.Series(0.50, index=index, dtype='float64')
+        trend_rows = regime.isin(['bull_trend', 'bear_trend'])
+        confidence.loc[trend_rows] = trend_confidence.loc[trend_rows]
+        range_rows = regime == 'range'
+        confidence.loc[range_rows] = range_confidence.loc[range_rows]
+        choppy_rows = regime == 'choppy'
+        confidence.loc[choppy_rows] = choppy_confidence.loc[choppy_rows]
 
-                    bearish_momentum_decay = all(
-                        macd_values[i] > macd_values[i-1]
-                        for i in range(-3, 0)
-                    ) and macd_values[-1] < 0
+        return pd.DataFrame({
+            'market_regime': regime,
+            'regime_confidence': confidence,
+            'atr_percentile': atr_percentile,
+        }, index=index)
 
-                    if bullish_momentum_decay:
-                        warning_signals.append('bullish_momentum_decay')
-                        warning_score += 25
-                    elif bearish_momentum_decay:
-                        warning_signals.append('bearish_momentum_decay')
-                        warning_score += 25
+    def latest_regime_snapshot(self, dataframe: DataFrame) -> pd.Series:
+        """Reuse already-computed per-candle labels in callbacks when available."""
+        if dataframe.empty:
+            return pd.Series({'market_regime': 'transition', 'regime_confidence': 0.50})
 
-            # === 2. RSI divergence detection (simplified version)===
-            if 'rsi_14' in dataframe.columns and len(dataframe) >= 10:
-                price_trend = dataframe['close'].tail(10)
-                rsi_trend = dataframe['rsi_14'].tail(10)
-
-                # Price makes new high but RSI doesn't make new high (top divergence)
-                if price_trend.iloc[-1] > price_trend.iloc[-5]:
-                    if rsi_trend.iloc[-1] < rsi_trend.iloc[-5]:
-                        warning_signals.append('bearish_divergence')
-                        warning_score += 30
-
-                # Price makes new low but RSI doesn't make new low (bottom divergence)
-                elif price_trend.iloc[-1] < price_trend.iloc[-5]:
-                    if rsi_trend.iloc[-1] > rsi_trend.iloc[-5]:
-                        warning_signals.append('bullish_divergence')
-                        warning_score += 30
-
-            # === 3. Key support/resistance break ===
-            if 'ema_21' in dataframe.columns and 'ema_50' in dataframe.columns:
-                ema_21 = current.get('ema_21', 0)
-                ema_50 = current.get('ema_50', 0)
-                close = current.get('close', 0)
-                prev_close = dataframe['close'].iloc[-2] if len(dataframe) > 1 else close
-
-                # Break below EMA21 (bullish trend alert)
-                if prev_close > ema_21 and close < ema_21:
-                    warning_signals.append('break_ema21_down')
-                    warning_score += 20
-
-                # Break above EMA21 (bearish trend alert)
-                elif prev_close < ema_21 and close > ema_21:
-                    warning_signals.append('break_ema21_up')
-                    warning_score += 20
-
-            # === 4. Reverse high volume ===
-            if 'volume_ratio' in dataframe.columns:
-                volume_ratio = current.get('volume_ratio', 1.0)
-                close_change = (current['close'] - dataframe['close'].iloc[-2]) / dataframe['close'].iloc[-2]
-
-                # Large volume sell-off (bullish alert)
-                if volume_ratio > 1.5 and close_change < -0.01:
-                    warning_signals.append('high_volume_selloff')
-                    warning_score += 25
-
-                # Large volume rally (bearish alert)
-                elif volume_ratio > 1.5 and close_change > 0.01:
-                    warning_signals.append('high_volume_rally')
-                    warning_score += 25
-
-            # === 5. ADX trend weakening ===
-            if 'adx' in dataframe.columns and len(dataframe) >= 3:
-                adx_values = dataframe['adx'].tail(3).values
-                # ADX continuously declining and previously high
-                if adx_values[-3] > 30 and adx_values[-1] < adx_values[-2] < adx_values[-3]:
-                    warning_signals.append('adx_weakening')
-                    warning_score += 20
-
-            return {
-                'warning_level': min(warning_score, 100),
-                'signals': warning_signals,
-                'has_warning': warning_score > 30  # 30 points or more counts as a warning
-            }
-
-        except Exception as e:
-            logger.warning(f"Warning system detection failed: {e}")
-            return {'warning_level': 0, 'signals': []}
+        latest = dataframe.iloc[-1]
+        regime = latest.get('market_regime')
+        confidence = pd.to_numeric(latest.get('regime_confidence', np.nan), errors='coerce')
+        if regime in self.regime_configs and pd.notna(confidence):
+            return pd.Series({'market_regime': regime, 'regime_confidence': float(confidence)})
+        return self.classify_dataframe(dataframe).iloc[-1]
 
     def classify_market_regime(self, dataframe: DataFrame) -> str:
-        """
-        Identify current market state to determine suitable trading style
+        """Return the latest causal per-candle market regime."""
+        return str(self.latest_regime_snapshot(dataframe)['market_regime'])
 
-        🚀 Optimization: Multi-level analysis system
-        - Fast layer (10 K-lines/50 minutes): Weight 60% - Capture rapid shifts
-        - Medium layer (30 K-lines/150 minutes): Weight 30% - Trend confirmation
-        - Long layer (50 K-lines/250 minutes): Weight 10% - Strong trend filtering
-        """
-
-        if dataframe.empty or len(dataframe) < 50:
-            return "stable"  # Use stable mode when data insufficient
-
-        try:
-            current_data = dataframe.iloc[-1]
-
-            # === Get early warning signals ===
-            warning = self.detect_reversal_warning(dataframe)
-            has_warning = warning.get('has_warning', False)
-            warning_level = warning.get('warning_level', 0)
-
-            # === Multi-level market characteristic analysis ===
-
-            # Fast layer (10 K-lines - capture rapid changes)
-            fast_data = dataframe.tail(10)
-            fast_trend = current_data.get('trend_strength', 50)
-            fast_adx = current_data.get('adx', 20)
-            fast_volatility = current_data.get('volatility_state', 50)
-            fast_atr = fast_data['atr_p'].mean() if 'atr_p' in fast_data.columns else 0.02
-            fast_price_range = (fast_data['high'].max() - fast_data['low'].min()) / fast_data['close'].mean() if fast_data['close'].mean() > 0 else 0
-
-            # Medium layer (30 K-lines - trend confirmation)
-            mid_data = dataframe.tail(30)
-            mid_trend = mid_data['trend_strength'].mean() if 'trend_strength' in mid_data.columns else 50
-            mid_adx = mid_data['adx'].mean() if 'adx' in mid_data.columns else 20
-            mid_volatility = mid_data['volatility_state'].mean() if 'volatility_state' in mid_data.columns else 50
-            mid_atr = mid_data['atr_p'].mean() if 'atr_p' in mid_data.columns else 0.02
-            mid_price_range = (mid_data['high'].max() - mid_data['low'].min()) / mid_data['close'].mean() if mid_data['close'].mean() > 0 else 0
-
-            # Long layer (50 K-lines - strong trend filtering)
-            long_data = dataframe.tail(50)
-            long_trend = long_data['trend_strength'].mean() if 'trend_strength' in long_data.columns else 50
-            long_adx = long_data['adx'].mean() if 'adx' in long_data.columns else 20
-            long_volatility = long_data['volatility_state'].mean() if 'volatility_state' in long_data.columns else 50
-            long_atr = long_data['atr_p'].mean() if 'atr_p' in long_data.columns else 0.02
-
-            # === Weighted comprehensive scoring ===
-            # Fast layer weight 60% (aggressive configuration)
-            # Medium layer weight 30%
-            # Long layer weight 10%
-
-            weighted_trend = fast_trend * 0.6 + mid_trend * 0.3 + long_trend * 0.1
-            weighted_adx = fast_adx * 0.6 + mid_adx * 0.3 + long_adx * 0.1
-            weighted_volatility = fast_volatility * 0.6 + mid_volatility * 0.3 + long_volatility * 0.1
-            weighted_atr = fast_atr * 0.6 + mid_atr * 0.3 + long_atr * 0.1
-            weighted_price_range = fast_price_range * 0.6 + mid_price_range * 0.3
-
-            # === Early warning adjustment ===
-            # If there's strong warning, lower aggressive mode threshold, switch to stable mode faster
-            if warning_level > 60:
-                # High warning: Force downgrade
-                weighted_trend *= 0.7
-                weighted_adx *= 0.7
-            elif warning_level > 30:
-                # Moderate warning: Moderate downgrade
-                weighted_trend *= 0.85
-                weighted_adx *= 0.85
-
-            # === Market state determination logic (adjusted thresholds) ===
-
-            # Aggressive mode conditions: Strong trend + High volatility + Clear direction + No severe warning
-            if (weighted_trend > 75 and weighted_adx > 30 and
-                weighted_volatility > 60 and weighted_atr > 0.025 and
-                warning_level < 50):  # Warning can't be too high
-                return "aggressive"
-
-            # Sideways mode conditions: Weak trend + Low volatility + Range-bound
-            elif (weighted_trend < 45 and weighted_adx < 18 and
-                  weighted_volatility < 35 and weighted_price_range < 0.12):
-                return "sideways"
-
-            # Stable mode: Other situations or uncertain state (including warnings)
-            else:
-                return "stable"
-
-        except Exception as e:
-            logger.warning(f"Market state classification failed, using stable mode: {e}")
-            return "stable"
-
-    def should_switch_style(self, dataframe: DataFrame) -> tuple[bool, str]:
-        """Determine if trading style should be switched"""
-
-        # Check cooldown period
-        if self.style_switch_cooldown > 0:
-            self.style_switch_cooldown -= 1
-            return False, self.current_style
-
-        # Analyze current market state
+    def should_switch_regime(self, dataframe: DataFrame) -> tuple[bool, str]:
+        """Switch the live summary state only after the cooldown interval."""
         suggested_regime = self.classify_market_regime(dataframe)
-
-        # If suggested state same as current, no switch
-        if suggested_regime == self.current_style:
-            return False, self.current_style
-
-        # Need to switch, set cooldown period
+        if suggested_regime == self.current_regime:
+            return False, self.current_regime
+        latest_time = None
+        if 'date' in dataframe.columns and not dataframe.empty:
+            latest_time = pd.to_datetime(dataframe['date'].iloc[-1], utc=True, errors='coerce')
+        if latest_time is None or pd.isna(latest_time):
+            latest_time = pd.Timestamp.now(tz='UTC')
+        if self.last_switch_time is not None and latest_time - self.last_switch_time < self.min_switch_interval:
+            return False, self.current_regime
         return True, suggested_regime
 
-    def switch_style(self, new_style: str, reason: str = "") -> bool:
-        """Switch trading style"""
-
-        if new_style not in self.style_configs:
-            logger.error(f"Unknown trading style: {new_style}")
+    def switch_regime(self, new_regime: str, reason: str = "") -> bool:
+        """Update the live regime summary state."""
+        if new_regime not in self.regime_configs:
+            logger.error(f"Unknown market regime: {new_regime}")
             return False
-
-        old_style = self.current_style
-        self.current_style = new_style
-        self.style_switch_cooldown = self.min_switch_interval
-
+        old_regime = self.current_regime
+        self.current_regime = new_regime
+        self.last_switch_time = pd.Timestamp.now(tz='UTC')
+        self.regime_switch_cooldown = self.min_switch_interval
         self._log_message(
-            f"🔄 Trading style switched: {old_style} → {new_style} | Reason: {reason}",
-            importance="critical"
+            f"Market regime switched: {old_regime} → {new_regime} | Reason: {reason}",
+            importance="critical",
         )
-
         return True
 
     def get_dynamic_leverage_range(self) -> tuple[int, int]:
-        """Get current style leverage range"""
+        """Get current regime leverage range"""
         config = self.get_current_config()
         return config['leverage_range']
 
     def get_dynamic_position_range(self) -> tuple[float, float]:
-        """Get current style position range"""
+        """Get current regime position range"""
         config = self.get_current_config()
         return config['position_range']
 
     # Removed get_dynamic_stoploss_range - Simplified stop loss logic
 
     def get_risk_per_trade(self) -> float:
-        """Get current style single trade risk"""
+        """Get current regime single trade risk"""
         config = self.get_current_config()
         return config['risk_per_trade']
 
     def get_signal_threshold(self, signal_type: str = 'entry') -> float:
-        """Get current style signal threshold"""
+        """Get current regime signal threshold"""
         config = self.get_current_config()
         return config.get(f'{signal_type}_threshold', 5.0)
 
-    def get_max_concurrent_trades(self) -> int:
-        """Get current style maximum concurrent trades"""
-        config = self.get_current_config()
-        return config['max_trades']
-
-    def get_style_summary(self) -> dict:
-        """Get current style complete information summary"""
+    def get_regime_summary(self) -> dict:
+        """Get current regime summary"""
         config = self.get_current_config()
 
         return {
-            'current_style': self.current_style,
-            'style_name': config['name'],
+            'current_regime': self.current_regime,
+            'regime_name': config['name'],
             'description': config['description'],
             'leverage_range': config['leverage_range'],
             'position_range': [f"{p*100:.0f}%" for p in config['position_range']],
             'risk_per_trade': f"{config['risk_per_trade']*100:.1f}%",
-            'max_trades': config['max_trades'],
-            'switch_cooldown': self.style_switch_cooldown
+            'switch_cooldown': self.regime_switch_cooldown
         }
 
 class UltraSmartStrategy(IStrategy):
@@ -448,11 +311,9 @@ class UltraSmartStrategy(IStrategy):
     can_short: bool = True
 
     # === Feature switches ===
-    # [Removed] enable_profit_protection - Function integrated into adjust_trade_position
+    # Profit protection is implemented through custom_stoploss and custom_exit.
     enforce_small_stake_for_non_bluechips = False   # Disable forced small position limit - Let other coins have enough funds to profit
     use_mtf_entry_filter = True      # Multi-timeframe filter switch - Optimized to only use 1h, low delay but maintain accuracy
-    entry_confidence_threshold_long = 0.55    # Long confidence threshold
-    entry_confidence_threshold_short = 0.55   # Short confidence threshold
     enable_signal_inactive_logging = True     # Whether to record signal absence logs
     signal_inactive_log_interval = 600        # Minimum interval for same pair signal absence log (seconds)
     enable_dca_logging = True                 # Whether to record DCA and partial profit taking logs
@@ -529,7 +390,7 @@ class UltraSmartStrategy(IStrategy):
     }
 
     # Multi-timeframe data preload configuration
-    # Explanation: This strategy uses multiple timeframes for trend analysis in analyze_multi_timeframe()
+    # Explanation: This strategy aligns 1h candles in populate_indicators()
     # Must be declared here so DataProvider preloads data, otherwise runtime error
     def informative_pairs(self) -> List[Tuple[str, str]]:
         """
@@ -547,20 +408,20 @@ class UltraSmartStrategy(IStrategy):
 
         pairs = self.dp.current_whitelist()
         # Only add timeframes different from main timeframe, avoid duplicate loading
-        # ⚠️ Note: The timeframe list here must be consistent with the configuration in analyze_multi_timeframe()
+        # 1h data is aligned to each 15m candle close in populate_indicators.
         informative_tfs = [tf for tf in ['1h'] if tf != self.timeframe]
         return [(pair, tf) for pair in pairs for tf in informative_tfs]
 
     # Enhanced indicator calculation: Support all advanced technical analysis functions
-    startup_candle_count: int = 250  # Need sufficient data to calculate EMA_200 (200 periods) + buffer
+    startup_candle_count: int = 999  # EMA_200 variance rounds to zero at 999 candles in recursive analysis
 
     # Smart trading mode: Optimized configuration after precise entry
     position_adjustment_enable = True
-    max_dca_orders = 5  # Reduce DCA dependency after precise entry, improve capital efficiency
+    max_dca_orders = 4  # Maximum additional DCA entries (initial entry is not counted)
     strong_signal_cooldown_bars = 2  # Shorten cooldown, moderately increase entry frequency
 
     # 🔧 DCA feature switch - Used to accelerate backtesting and simplify strategy
-    enable_dca = True  # Set to False to completely disable DCA function, accelerate backtesting
+    enable_dca = False  # Disable averaging down while regime and risk rules are revalidated
 
     # === 📊 Confidence threshold configuration ===
     confidence_threshold_dca = 0.4            # DCA minimum confidence requirement (only high confidence trades add position)
@@ -581,7 +442,6 @@ class UltraSmartStrategy(IStrategy):
 
     # === 🎯 Smart trailing stop system configuration ===
     enable_trailing_stop = True                    # Enable smart trailing stop
-    trailing_only_in_profit = True                 # Only trail in profit (in line with NoStoploss philosophy)
 
     # Three-level activation based on confidence (determine when to start trailing)
     trailing_activation_low_confidence = 0.03      # Low confidence(≤0.55): 3% activation (optimized: from 1.5% increased)
@@ -658,8 +518,8 @@ class UltraSmartStrategy(IStrategy):
         "0": 999  # Actually disable ROI, let smart exit signals take over
     }
 
-    # Completely disable stop loss (
-    stoploss = -0.99  # Disable stop loss  # Default 7% stop loss, will be covered by dynamic stop loss system
+    # Hard cap matches the dynamic stoploss calculator's 35% maximum account risk.
+    stoploss = -0.08
     use_custom_stoploss = True  # Enable smart trailing stop system
 
     # Disable Freqtrade native trailing stop (use custom_stoploss for smarter trailing)
@@ -678,7 +538,6 @@ class UltraSmartStrategy(IStrategy):
         'stoploss': 'market',
         'stoploss_on_exchange': True,  # Enable exchange stop loss to protect funds
         'stoploss_on_exchange_interval': 15,
-        'stoploss_on_exchange_market_ratio': 0.99
     }
 
     # Chart configuration - Ensure all key indicators visible in FreqUI
@@ -721,7 +580,7 @@ class UltraSmartStrategy(IStrategy):
         'exit': 'gtc'
     }
 
-    # === Dynamic strategy core parameters (automatically adjusted based on trading style) ===
+    # === Dynamic strategy core parameters (automatically adjusted based on market regime) ===
     # Note: The following parameters will be overridden by dynamic properties after initialization
     _base_leverage_multiplier = 2  # Default base leverage
     _base_max_leverage = 10        # Default maximum leverage
@@ -826,18 +685,18 @@ class UltraSmartStrategy(IStrategy):
         # Removed StrategyDecisionLogger - Use standard logger
         self.event_log.info("startup", importance="summary", version="v2", strategy="UltraSmartStrategy")
 
-        # === Trading style management system initialization ===
-        self.style_manager = TradingStyleManager(log_callback=self._log_message, verbosity=self._log_verbosity)
+        # === Market regime management system initialization ===
+        self.regime_manager = MarketRegimeManager(log_callback=self._log_message, verbosity=self._log_verbosity)
         self.event_log.info(
-            "style_manager_init",
+            "market_regime_manager_init",
             importance="summary",
-            current_style=self.style_manager.current_style,
-            switch_cooldown=self.style_manager.style_switch_cooldown,
+            current_regime=self.regime_manager.current_regime,
+            switch_cooldown=self.regime_manager.regime_switch_cooldown,
         )
 
-        # Initialize style switch record
-        self.last_style_check = datetime.now(timezone.utc)
-        self.style_check_interval = 300  # Check style switch every 5 minutes
+        # Initialize regime switch record
+        self.last_regime_check = datetime.now(timezone.utc)
+        self.regime_check_interval = 300  # Check regime switch every 5 minutes
 
         # === Smart trailing stop status dictionary ===
         self._trailing_stop_state = {}  # {trade_key: {'peak_profit': float, 'exits_completed': bool, 'last_distance': float}}
@@ -853,6 +712,36 @@ class UltraSmartStrategy(IStrategy):
         if importance == "debug":
             return logging.DEBUG
         return logging.INFO  # Force output all logs
+
+    def _is_backtest_mode(self) -> bool:
+        runmode = getattr(getattr(self, 'dp', None), 'runmode', None)
+        runmode = getattr(runmode, 'value', runmode)
+        return runmode in {'backtest', 'hyperopt'}
+
+    def _closed_candles_as_of(self, dataframe: DataFrame, current_time: datetime) -> DataFrame:
+        """Keep only candles fully closed by the callback timestamp."""
+        if dataframe.empty:
+            return dataframe
+        if 'date' in dataframe.columns:
+            candle_times = pd.to_datetime(dataframe['date'], utc=True, errors='coerce')
+        elif isinstance(dataframe.index, pd.DatetimeIndex):
+            candle_times = pd.to_datetime(dataframe.index, utc=True, errors='coerce')
+        else:
+            return dataframe.iloc[0:0].copy()
+        cutoff = pd.Timestamp(current_time)
+        cutoff = cutoff.tz_localize('UTC') if cutoff.tzinfo is None else cutoff.tz_convert('UTC')
+        try:
+            duration = pd.Timedelta(self.timeframe)
+        except Exception:
+            duration = pd.Timedelta(minutes=15)
+        mask = (candle_times + duration <= cutoff) & candle_times.notna()
+        return dataframe.loc[mask].copy()
+
+    def _is_live_mode(self) -> bool:
+        """Return True only when the data provider can supply a live order book."""
+        runmode = getattr(getattr(self, 'dp', None), 'runmode', None)
+        runmode = getattr(runmode, 'value', runmode)
+        return runmode in {'live', 'dry_run'}
 
     def _log_message(self, message: str, *, importance: str = "verbose", extra: Optional[dict] = None) -> None:
         level = self._resolve_log_level(importance)
@@ -942,36 +831,36 @@ class UltraSmartStrategy(IStrategy):
 
         self.last_cache_cleanup = current_time
 
-    # ===== Dynamic trading style system =====
+    # ===== Dynamic market regime system =====
 
     @property
     def leverage_multiplier(self) -> int:
-        """Dynamic leverage multiplier - Based on current trading style"""
-        leverage_range = self.style_manager.get_dynamic_leverage_range()
+        """Dynamic leverage multiplier - Based on current market regime"""
+        leverage_range = self.regime_manager.get_dynamic_leverage_range()
         return leverage_range[0]  # Use range lower bound as base multiplier
 
     @property
     def max_leverage(self) -> int:
-        """Dynamic maximum leverage - Based on current trading style"""
-        leverage_range = self.style_manager.get_dynamic_leverage_range()
+        """Dynamic maximum leverage - Based on current market regime"""
+        leverage_range = self.regime_manager.get_dynamic_leverage_range()
         return leverage_range[1]  # Use range upper bound as maximum multiplier
 
     @property
     def base_position_size(self) -> float:
-        """Dynamic base position size - Based on current trading style"""
-        position_range = self.style_manager.get_dynamic_position_range()
+        """Dynamic base position size - Based on current market regime"""
+        position_range = self.regime_manager.get_dynamic_position_range()
         return position_range[0]  # Use range lower bound as base position
 
     @property
     def max_position_size(self) -> float:
-        """Dynamic maximum position size - Based on current trading style"""
-        position_range = self.style_manager.get_dynamic_position_range()
+        """Dynamic maximum position size - Based on current market regime"""
+        position_range = self.regime_manager.get_dynamic_position_range()
         return position_range[1]  # Use range upper bound as maximum position
 
     @property
     def max_risk_per_trade(self) -> float:
-        """Dynamic single trade maximum risk - Based on current trading style"""
-        return self.style_manager.get_risk_per_trade()
+        """Dynamic single trade maximum risk - Based on current market regime"""
+        return self.regime_manager.get_risk_per_trade()
 
     @property
     def protections(self):
@@ -985,42 +874,42 @@ class UltraSmartStrategy(IStrategy):
 
     # Removed dynamic_stoploss - Simplified stop loss logic
 
-    def check_and_switch_trading_style(self, dataframe: DataFrame) -> None:
-        """Check and switch trading style"""
+    def check_and_switch_market_regime(self, dataframe: DataFrame) -> None:
+        """Check and switch market regime"""
 
         current_time = datetime.now(timezone.utc)
 
-        # Check if it's time to check style
-        if (current_time - self.last_style_check).seconds < self.style_check_interval:
+        # Check whether the regime should be refreshed
+        if (current_time - self.last_regime_check).seconds < self.regime_check_interval:
             return
 
-        self.last_style_check = current_time
+        self.last_regime_check = current_time
 
-        # Check if style switch needed
-        should_switch, new_style = self.style_manager.should_switch_style(dataframe)
+        # Check whether the regime changed
+        should_switch, new_regime = self.regime_manager.should_switch_regime(dataframe)
 
         if should_switch:
-            old_config = self.style_manager.get_current_config()
+            old_config = self.regime_manager.get_current_config()
 
-            # Execute style switch
-            market_regime = self.style_manager.classify_market_regime(dataframe)
+            # Apply the regime change to the live summary state
+            market_regime = self.regime_manager.classify_market_regime(dataframe)
             reason = f"Market state change: {market_regime}"
 
-            if self.style_manager.switch_style(new_style, reason):
-                new_config = self.style_manager.get_current_config()
+            if self.regime_manager.switch_regime(new_regime, reason):
+                new_config = self.regime_manager.get_current_config()
 
-                # Record style switch log
-                self._log_style_switch(old_config, new_config, reason, dataframe)
+                # Record regime switch details
+                self._log_regime_switch(old_config, new_config, reason, dataframe)
 
-    def _log_style_switch(self, old_config: dict, new_config: dict,
+    def _log_regime_switch(self, old_config: dict, new_config: dict,
                          reason: str, dataframe: DataFrame) -> None:
-        """Record style switch details"""
+        """Record regime switch details"""
 
         try:
             current_data = dataframe.iloc[-1] if not dataframe.empty else {}
 
             switch_log = f"""
-==================== Trading Style Switch ====================
+==================== Market Regime Switch ====================
 Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}
 Switch reason: {reason}
 
@@ -1030,39 +919,44 @@ Switch reason: {reason}
 ├─ Volatility state: {current_data.get('volatility_state', 0):.0f}/100
 ├─ ATR volatility: {(current_data.get('atr_p', 0) * 100):.2f}%
 
-🔄 Style Change Details:
-├─ Original style: {old_config['name']} → New style: {new_config['name']}
+🔄 Regime Change Details:
+├─ Previous regime: {old_config['name']} → New regime: {new_config['name']}
 ├─ Leverage adjustment: {old_config['leverage_range']} → {new_config['leverage_range']}
 ├─ Position adjustment: {[f"{p*100:.0f}%" for p in old_config['position_range']]} → {[f"{p*100:.0f}%" for p in new_config['position_range']]}
 ├─ Risk adjustment: {old_config['risk_per_trade']*100:.1f}% → {new_config['risk_per_trade']*100:.1f}%
 
-🎯 New Style Features:
+🎯 New Regime Policy:
 ├─ Description: {new_config['description']}
 ├─ Entry threshold: {new_config['entry_threshold']:.1f}
-├─ Maximum concurrent: {new_config['max_trades']} trades
-├─ Cooldown period: {self.style_manager.style_switch_cooldown} hours
+├─ Stop trigger (trade P&L): {new_config['max_loss']:.1%}
+├─ Cooldown period: {self.regime_manager.regime_switch_cooldown}
 
 =================================================="""
 
             self._log_message(switch_log, importance="summary")
 
-            # Record style switch
-            style_summary = self.style_manager.get_style_summary()
-            self._log_message(f"🔄 Style switch completed: {style_summary}", importance="summary")
+            # Record regime switch
+            regime_summary = self.regime_manager.get_regime_summary()
+            self._log_message(f"🔄 Regime switch completed: {regime_summary}", importance="summary")
 
         except Exception as e:
-            logger.error(f"Style switch log recording failed: {e}")
+            logger.error(f"Regime switch log recording failed: {e}")
 
-    def get_current_trading_style_info(self) -> dict:
-        """Get current trading style detailed information"""
-        return self.style_manager.get_style_summary()
+    def get_current_market_regime_info(self) -> dict:
+        """Get current market regime detailed information"""
+        return self.regime_manager.get_regime_summary()
 
     # Removed informative_pairs() method - No longer needed without informative timeframes
 
     def get_market_orderbook(self, pair: str) -> Dict:
         """Get order book data"""
         try:
-            # In backtest/HYPEROPT mode, order book data unavailable
+            # Historical candles have no historical order-book snapshots.
+            # Query an order book only in explicit live/dry-run modes; unknown
+            # and analysis modes must stay deterministic and use neutral data.
+            if not self._is_live_mode():
+                return self._get_default_orderbook()
+
             if not hasattr(self, 'dp') or self.dp is None:
                 return self._get_default_orderbook()
 
@@ -1690,21 +1584,22 @@ Switch reason: {reason}
         price_strength = upward_strength + downward_strength  # Combined scoring
 
         # === 3. Time persistence validation ===
-        # Breakout persistence confirmation (looking at next 2-3 candles)
+        # Confirm persistence with closed candles only; forward shifts leaked
+        # the next candle into historical breakout scores.
         breakout_persistence = self._safe_series(0, len(dataframe))
 
-        # Upward breakout persistence
+        # Upward breakout persistence: this and the previous candle held above the mid-band.
         upward_persistence = (
             (dataframe['close'] > dataframe['bb_middle']) &  # Currently above middle band
-            (dataframe['close'].shift(-1) > dataframe['bb_middle'].shift(-1)) &  # Next candle also above
-            (dataframe['low'].shift(-1) > dataframe['bb_middle'].shift(-1) * 0.995)  # And not pulling back deeply
+            (dataframe['close'].shift(1) > dataframe['bb_middle'].shift(1)) &
+            (dataframe['low'].shift(1) > dataframe['bb_middle'].shift(1) * 0.995)
         ).astype(int) * 2
 
-        # Downward breakout persistence
+        # Downward breakout persistence: this and the previous candle held below the mid-band.
         downward_persistence = (
             (dataframe['close'] < dataframe['bb_middle']) &  # Currently below middle band
-            (dataframe['close'].shift(-1) < dataframe['bb_middle'].shift(-1)) &  # Next candle also below
-            (dataframe['high'].shift(-1) < dataframe['bb_middle'].shift(-1) * 1.005)  # And not rebounding much
+            (dataframe['close'].shift(1) < dataframe['bb_middle'].shift(1)) &
+            (dataframe['high'].shift(1) < dataframe['bb_middle'].shift(1) * 1.005)
         ).astype(int) * -2
 
         breakout_persistence = upward_persistence + downward_persistence
@@ -1843,7 +1738,8 @@ Switch reason: {reason}
         new_columns['kijun'] = (dataframe['high'].rolling(kijun).max() + dataframe['low'].rolling(kijun).min()) / 2
         new_columns['senkou_a'] = ((new_columns['tenkan'] + new_columns['kijun']) / 2).shift(kijun)
         new_columns['senkou_b'] = ((dataframe['high'].rolling(senkou_b).max() + dataframe['low'].rolling(senkou_b).min()) / 2).shift(kijun)
-        new_columns['chikou'] = dataframe['close'].shift(-kijun)
+        # Chikou is conventionally plotted backward and would require future
+        # closes at the current row. This strategy does not use it, so omit it.
 
         # Use direct assignment to add all new columns, avoiding index issues caused by concat
         if new_columns:
@@ -2068,10 +1964,6 @@ Switch reason: {reason}
     def calculate_advanced_volume_indicators(self, dataframe: DataFrame) -> DataFrame:
         """Calculate advanced volume indicators"""
 
-        # Accumulation/Distribution Line (A/D line)
-        dataframe['ad_line'] = ta.AD(dataframe)
-        dataframe['ad_line_ma'] = ta.SMA(dataframe['ad_line'], timeperiod=20)
-
         # Money Flow Index (MFI - Volume-weighted RSI)
         dataframe['mfi'] = ta.MFI(dataframe, timeperiod=14)
 
@@ -2096,11 +1988,6 @@ Switch reason: {reason}
                                (dataframe['high'] - dataframe['close'])) / (dataframe['high'] - dataframe['low'] + 1e-10)
         money_flow_volume = money_flow_multiplier * dataframe['volume']
         dataframe['cmf'] = money_flow_volume.rolling(20).sum() / (dataframe['volume'].rolling(20).sum() + 1e-10)
-        
-        # Volume Price Trend（VPT）
-        vpt = (dataframe['volume'] * ((dataframe['close'] - dataframe['close'].shift(1)) / (dataframe['close'].shift(1) + 1e-10)))
-        dataframe['vpt'] = vpt.cumsum()
-        dataframe['vpt_ma'] = dataframe['vpt'].rolling(20).mean()
         
         return dataframe
     
@@ -2178,8 +2065,10 @@ Switch reason: {reason}
         """Identify support and resistance levels"""
         # Calculate all support/resistance indicators, add at once to avoid fragmentation
         sr_columns = {
-            'local_max': dataframe['high'].rolling(window, center=True).max() == dataframe['high'],
-            'local_min': dataframe['low'].rolling(window, center=True).min() == dataframe['low'],
+            # Trailing windows keep these flags causal; centered windows use
+            # candles that have not closed yet.
+            'local_max': dataframe['high'].rolling(window).max() == dataframe['high'],
+            'local_min': dataframe['low'].rolling(window).min() == dataframe['low'],
             'resistance_distance': np.where(dataframe['close'] > 0,
                                            (dataframe['high'].rolling(50).max() - dataframe['close']) / dataframe['close'],
                                            0),
@@ -3117,7 +3006,8 @@ Switch reason: {reason}
         else:
             return "Low Risk"
 
-    def calculate_position_size(self, current_price: float, market_state: str, pair: str) -> float:
+    def calculate_position_size(self, current_price: float, market_state: str, pair: str,
+                                signal_direction: str = 'long', current_time: datetime = None) -> float:
         """Dynamic position management system - Enhanced version integrating all optimizations"""
 
         try:
@@ -3135,7 +3025,7 @@ Switch reason: {reason}
                 current_price=current_price,
                 market_state=market_state,
                 pair=pair,
-                signal_direction='long'  # Default long, in actual use should adjust based on current signal direction
+                signal_direction=signal_direction
             )
 
             final_position = enhanced_position_info['final_position_size']
@@ -3154,9 +3044,10 @@ Switch reason: {reason}
         except Exception as e:
             logger.error(f"Enhanced position calculation failed {pair}: {e}")
             # Fall back to original system
-            return self._fallback_position_calculation(current_price, market_state, pair)
+            return self._fallback_position_calculation(current_price, market_state, pair, current_time)
 
-    def _fallback_position_calculation(self, current_price: float, market_state: str, pair: str) -> float:
+    def _fallback_position_calculation(self, current_price: float, market_state: str, pair: str,
+                                       current_time: datetime = None) -> float:
         """Fallback position calculation system (used when enhanced system fails)"""
 
         # === 🎯 Get coin risk level ===
@@ -3211,7 +3102,7 @@ Switch reason: {reason}
         market_multiplier = market_multipliers.get(market_state, 1.0)
 
         # === Time period multiplier ===
-        time_multiplier = self.get_time_session_position_boost()
+        time_multiplier = self.get_time_session_position_boost(current_time)
 
         # === Account performance multiplier ===
         equity_multiplier = 1.0
@@ -3309,9 +3200,9 @@ Switch reason: {reason}
 
         return final_position
     
-    def get_time_session_position_boost(self) -> float:
+    def get_time_session_position_boost(self, current_time: datetime = None) -> float:
         """Get time session position boost"""
-        current_time = datetime.now(timezone.utc)
+        current_time = current_time or datetime.now(timezone.utc)
         hour = current_time.hour
 
         # Position adjustment based on trading activity
@@ -3739,43 +3630,6 @@ Switch reason: {reason}
         except Exception as e:
             logger.error(f"Failed to record trade targets {pair}: {e}")
 
-    def _verify_stoploss_calculation(self, pair: str, leverage: int, final_stoploss: float,
-                                    risk_factors: dict, components: dict):
-        """
-        🔍 Verify the reasonableness of stop loss calculation results
-        """
-        try:
-            # Verify if final stop loss value is within reasonable range
-            if final_stoploss < 0.01:
-                logger.warning(
-                    f"⚠️ Stop loss too small [{pair}]: {final_stoploss:.1%} < 1%, "
-                    f"Leverage={leverage}x, Asset={risk_factors['asset_type']}"
-                )
-            elif final_stoploss > 0.45:
-                logger.warning(
-                    f"⚠️ Stop loss too large[{pair}]: {final_stoploss:.1%} > 45%, "
-                    f"Leverage={leverage}x, Asset={risk_factors['asset_type']}"
-                )
-
-            # Verify if components are reasonable
-            if components['base_stoploss'] <= 0:
-                logger.error(f"❌ Base stop loss calculation error: {components['base_stoploss']}")
-
-            if components['atr_component'] < 0:
-                logger.error(f"❌ ATR component calculation error: {components['atr_component']}")
-
-            # Record detailed calculation process (DEBUG mode)
-            logger.debug(
-                f"📋 Stop loss calculation details {pair}:\n"
-                f"  · Input: Leverage={leverage}x, Asset={risk_factors['asset_type']}\n"
-                f"  · Risk factors: {risk_factors}\n"
-                f"  · Calculation components: {components}\n"
-                f"  · Result: {final_stoploss:.1%}"
-            )
-
-        except Exception as e:
-            logger.error(f"Stop loss verification exception: {e}")
-
     def calculate_leverage_adjusted_params(self, leverage: int, atr_value: float, entry_price: float, is_short: bool = False) -> dict:
         """
         🎯 Leverage adaptive parameter calculation system
@@ -4056,28 +3910,9 @@ Switch reason: {reason}
                 #    actions="fill=0|ewm_span=3",
                 #)
 
-            # === ATR indicator calibration ===
-            if 'atr_p' in dataframe.columns:
-                # ATR outlier handling
-                atr_median = dataframe['atr_p'].median()
-                atr_std = dataframe['atr_p'].std()
-
-                # Limit ATR to reasonable range (median ± 5 std devs)
-                lower_bound = max(0.001, atr_median - 5 * atr_std)
-                upper_bound = min(0.5, atr_median + 5 * atr_std)
-
-                original_atr_outliers = ((dataframe['atr_p'] < lower_bound) |
-                                       (dataframe['atr_p'] > upper_bound)).sum()
-
-                dataframe['atr_p'] = dataframe['atr_p'].clip(lower_bound, upper_bound)
-                dataframe['atr_p'] = dataframe['atr_p'].fillna(atr_median)
-
-                # self.event_log.info(
-                #    "indicator_calibrated",
-                #    indicator="atr_p",
-                #    outliers=original_atr_outliers,
-                #    bounds=f"{lower_bound:.4f}-{upper_bound:.4f}",
-                # )
+            # Keep atr_p as calculated from each candle. Whole-dataframe
+            # statistics (median/std) use future candles during backtests and
+            # therefore introduce lookahead bias into ATR and its dependents.
 
             # === ADX indicator calibration ===
             if 'adx' in dataframe.columns:
@@ -4128,7 +3963,9 @@ Switch reason: {reason}
                     null_count = dataframe[ema_col].isnull().sum()
                     if null_count > 0:
                         # Use forward fill to handle few nulls
-                        dataframe[ema_col] = dataframe[ema_col].ffill().bfill()
+                        # Do not backfill from later candles; that would leak
+                        # future EMA values into the warm-up rows.
+                        dataframe[ema_col] = dataframe[ema_col].ffill()
                         # self.event_log.info(
                         #     "ema_null_fill",
                         #     indicator=ema_col,
@@ -4431,288 +4268,159 @@ Switch reason: {reason}
 
         return avg_win / avg_loss if avg_loss > 0 else 1.5
 
-    def analyze_multi_timeframe(self, dataframe: DataFrame, metadata: dict) -> Dict:
-        """🕐 Enhanced MTF multi-timeframe confirmation mechanism - Improve signal quality"""
+    def _get_causal_hourly_dataframe(self, pair: str, dataframe: DataFrame) -> DataFrame:
+        """Align 1h indicators to 15m candle closes, never to the full-frame tail."""
+        columns = [
+            'h1_close', 'h1_ema_21', 'h1_ema_50', 'h1_rsi_14', 'h1_macd',
+            'h1_macd_signal', 'h1_adx', 'h1_adx_prev', 'h1_adx_prev2',
+            'h1_price_momentum', 'h1_rsi_momentum', 'h1_bullish_reversal',
+            'h1_bearish_reversal', 'h1_trend_weakening'
+        ]
+        empty = pd.DataFrame(
+            {column: pd.Series(np.nan, index=dataframe.index) for column in columns},
+            index=dataframe.index,
+        )
+        if dataframe.empty or 'date' not in dataframe.columns or getattr(self, 'dp', None) is None:
+            return empty
 
-        pair = metadata.get('pair', 'UNKNOWN')
+        try:
+            hourly = self.dp.get_pair_dataframe(pair, '1h')
+            if hourly is None or hourly.empty or 'date' not in hourly.columns:
+                return empty
+            hourly = hourly.copy()
+            if 'ema_21' not in hourly.columns:
+                hourly['ema_21'] = ta.EMA(hourly, timeperiod=21)
+            if 'ema_50' not in hourly.columns:
+                hourly['ema_50'] = ta.EMA(hourly, timeperiod=50)
+            if 'rsi_14' not in hourly.columns:
+                hourly['rsi_14'] = ta.RSI(hourly, timeperiod=14)
+            if 'adx' not in hourly.columns:
+                hourly['adx'] = ta.ADX(hourly, timeperiod=14)
+            if 'macd' not in hourly.columns or 'macd_signal' not in hourly.columns:
+                macd = ta.MACD(hourly, fastperiod=12, slowperiod=26, signalperiod=9)
+                hourly['macd'] = macd['macd']
+                hourly['macd_signal'] = macd['macdsignal']
 
-        # === Timeframe configuration (long-term optimization: 15m+1h dual confirmation)===
-        # Maintain fast response, avoid 4h delay
-        timeframes = {
-            '15m': {'weight': 0.60, 'required_candles': 100},  # Main cycle
-            '1h': {'weight': 0.40, 'required_candles': 50},    # Short-term trend confirmation
-        }
+            hourly['h1_adx_prev'] = hourly['adx'].shift(1)
+            hourly['h1_adx_prev2'] = hourly['adx'].shift(2)
+            prior_close = hourly['close'].shift(5)
+            hourly['h1_price_momentum'] = (hourly['close'] - prior_close) / prior_close.replace(0, np.nan) * 100
+            hourly['h1_rsi_momentum'] = hourly['rsi_14'] - hourly['rsi_14'].shift(3)
+            hourly['h1_bullish_reversal'] = (hourly['close'] < hourly['ema_21']) & (hourly['macd'] < hourly['macd_signal'])
+            hourly['h1_bearish_reversal'] = (hourly['close'] > hourly['ema_21']) & (hourly['macd'] > hourly['macd_signal'])
+            hourly['h1_trend_weakening'] = (
+                (hourly['adx'] < hourly['h1_adx_prev']) &
+                (hourly['h1_adx_prev'] < hourly['h1_adx_prev2'])
+            )
 
-        mtf_analysis = {}
+            right = pd.DataFrame({
+                '_available_at': pd.to_datetime(hourly['date'], utc=True) + pd.Timedelta(hours=1),
+                'h1_close': hourly['close'].to_numpy(),
+                'h1_ema_21': hourly['ema_21'].to_numpy(),
+                'h1_ema_50': hourly['ema_50'].to_numpy(),
+                'h1_rsi_14': hourly['rsi_14'].to_numpy(),
+                'h1_macd': hourly['macd'].to_numpy(),
+                'h1_macd_signal': hourly['macd_signal'].to_numpy(),
+                'h1_adx': hourly['adx'].to_numpy(),
+                'h1_adx_prev': hourly['h1_adx_prev'].to_numpy(),
+                'h1_adx_prev2': hourly['h1_adx_prev2'].to_numpy(),
+                'h1_price_momentum': hourly['h1_price_momentum'].to_numpy(),
+                'h1_rsi_momentum': hourly['h1_rsi_momentum'].to_numpy(),
+                'h1_bullish_reversal': hourly['h1_bullish_reversal'].to_numpy(),
+                'h1_bearish_reversal': hourly['h1_bearish_reversal'].to_numpy(),
+                'h1_trend_weakening': hourly['h1_trend_weakening'].to_numpy(),
+            }).dropna(subset=['_available_at']).sort_values('_available_at')
+            left = pd.DataFrame({
+                '_row': np.arange(len(dataframe)),
+                '_decision_at': pd.to_datetime(dataframe['date'], utc=True) + pd.Timedelta(minutes=15),
+            }).dropna(subset=['_decision_at']).sort_values('_decision_at')
+            aligned = pd.merge_asof(
+                left, right, left_on='_decision_at', right_on='_available_at',
+                direction='backward', allow_exact_matches=True,
+            )
+            aligned = aligned.set_index('_row').reindex(np.arange(len(dataframe)))
+            aligned.index = dataframe.index
+            return aligned[columns]
+        except Exception as exc:
+            logger.warning(f"Causal 1h alignment failed for {pair}: {exc}")
+            return empty
 
-        for tf, config in timeframes.items():
-            try:
-                # Get specified timeframe data
-                # Correction: Only when tf equals the strategy main timeframe (self.timeframe), use the input dataframe.
-                # Other timeframes are uniformly obtained from DataProvider, avoid incorrectly treating 15m as 5m.
-                if tf == self.timeframe:
-                    tf_dataframe = dataframe
-                else:
-                    tf_dataframe = self.dp.get_pair_dataframe(pair, tf)
+    def _populate_causal_mtf_indicators(
+        self, dataframe: DataFrame, metadata: dict, h1: DataFrame
+    ) -> DataFrame:
+        """Build row-wise 15m/1h consensus from candles closed by each row."""
+        def score(close, ema21, ema50, rsi, macd, macd_signal):
+            ema_bull = (close > ema21) & (ema21 > ema50)
+            ema_bear = (close < ema21) & (ema21 < ema50)
+            macd_bull = macd > macd_signal
+            macd_bear = macd < macd_signal
+            return (
+                (ema_bull.astype(float) - ema_bear.astype(float)) +
+                ((rsi > 55).astype(float) - (rsi < 48).astype(float)) +
+                (macd_bull.astype(float) - macd_bear.astype(float))
+            ) / 3.0
 
-                # Data validity check
-                if tf_dataframe.empty or len(tf_dataframe) < config['required_candles']:
-                    logger.debug(f"MTF {tf}: Insufficient data, using default analysis")
-                    mtf_analysis[tf] = self._get_default_tf_analysis()
-                    continue
+        score_15m = score(dataframe['close'], dataframe['ema_21'], dataframe['ema_50'], dataframe['rsi_14'], dataframe['macd'], dataframe['macd_signal'])
+        score_1h = score(h1['h1_close'], h1['h1_ema_21'], h1['h1_ema_50'], h1['h1_rsi_14'], h1['h1_macd'], h1['h1_macd_signal']).fillna(0.0)
+        weighted_score = score_15m * 0.60 + score_1h * 0.40
+        bull_count = (score_15m > 0.33).astype(int) + (score_1h > 0.33).astype(int)
+        bear_count = (score_15m < -0.20).astype(int) + (score_1h < -0.20).astype(int)
 
-                # === Core technical analysis ===
-                current_data = tf_dataframe.iloc[-1]
-                recent_data = tf_dataframe.tail(20)  # Recent 20 candles
+        direction = pd.Series('neutral', index=dataframe.index, dtype=object)
+        direction.loc[(bull_count > bear_count) & (bull_count > 0)] = 'bullish'
+        direction.loc[(bear_count > bull_count) & (bear_count > 0)] = 'bearish'
+        strength = pd.Series('weak', index=dataframe.index, dtype=object)
+        moderate = ((bull_count == 1) & (bear_count == 0)) | ((bear_count == 1) & (bull_count == 0))
+        strength.loc[moderate] = 'moderate'
+        strength.loc[(bull_count == 2) | (bear_count == 2)] = 'very_strong'
 
-                # Basic indicator retrieval
-                close = current_data.get('close', 0)
-                high = current_data.get('high', close)
-                low = current_data.get('low', close)
+        momentum_bull = (h1['h1_price_momentum'] > 0.5) & (h1['h1_rsi_momentum'] > 0)
+        momentum_bear = (h1['h1_price_momentum'] < -0.5) & (h1['h1_rsi_momentum'] < 0)
+        momentum_consistency = (momentum_bull | momentum_bear).astype(float).fillna(0.0)
+        alignment = pd.concat([bull_count, bear_count], axis=1).max(axis=1) / 2.0
+        moderate_bull = (direction == 'bullish') & strength.isin(['moderate', 'very_strong']) & (weighted_score > 0.2)
+        moderate_bear = (direction == 'bearish') & strength.isin(['moderate', 'very_strong']) & (weighted_score < -0.2)
 
-                # Calculate missing indicators (if they don't exist)
-                if 'rsi_14' not in tf_dataframe.columns:
-                    tf_dataframe['rsi_14'] = ta.RSI(tf_dataframe['close'], timeperiod=14)
-                if 'ema_21' not in tf_dataframe.columns:
-                    tf_dataframe['ema_21'] = ta.EMA(tf_dataframe['close'], timeperiod=21)
-                if 'ema_50' not in tf_dataframe.columns:
-                    tf_dataframe['ema_50'] = ta.EMA(tf_dataframe['close'], timeperiod=50)
-                if 'adx' not in tf_dataframe.columns:
-                    tf_dataframe['adx'] = ta.ADX(tf_dataframe['high'], tf_dataframe['low'], tf_dataframe['close'], timeperiod=14)
-                if 'macd' not in tf_dataframe.columns:
-                    macd, macd_signal, macd_hist = ta.MACD(tf_dataframe['close'])
-                    tf_dataframe['macd'] = macd
-                    tf_dataframe['macd_signal'] = macd_signal
+        dataframe['mtf_consensus_direction'] = direction
+        dataframe['mtf_consensus_strength'] = strength
+        dataframe['mtf_trend_score'] = weighted_score
+        dataframe['mtf_strength_score'] = 0.60 * (dataframe['adx'] > 20).astype(float) + 0.40 * (h1['h1_adx'] > 20).fillna(False).astype(float)
+        dataframe['mtf_alignment_ratio'] = alignment
+        dataframe['mtf_momentum_consistency'] = momentum_consistency
+        dataframe['mtf_confirmation_score'] = dataframe['mtf_strength_score'] * 0.7 + momentum_consistency * 0.3
+        dataframe['mtf_long_filter'] = ((weighted_score > 0.1) | moderate_bull | (momentum_consistency > 0.5)).astype(int)
+        dataframe['mtf_short_filter'] = ((weighted_score < -0.1) | moderate_bear | (momentum_consistency > 0.5)).astype(int)
+        dataframe['h1_available'] = h1['h1_close'].notna()
+        dataframe['h1_bullish_reversal'] = h1['h1_bullish_reversal'].fillna(False).astype(bool)
+        dataframe['h1_bearish_reversal'] = h1['h1_bearish_reversal'].fillna(False).astype(bool)
+        dataframe['h1_trend_weakening'] = h1['h1_trend_weakening'].fillna(False).astype(bool)
+        return dataframe
 
-                # Re-get current data (with newly calculated indicators)
-                current_data = tf_dataframe.iloc[-1]
-
-                rsi = current_data.get('rsi_14', 50)
-                ema_21 = current_data.get('ema_21', close)
-                ema_50 = current_data.get('ema_50', close)
-                adx = current_data.get('adx', 25)
-                macd = current_data.get('macd', 0)
-                macd_signal = current_data.get('macd_signal', 0)
-
-                # === 1. Trend direction analysis ===
-                # EMA alignment analysis
-                ema_bullish = close > ema_21 > ema_50
-                ema_bearish = close < ema_21 < ema_50
-
-                # MACD trend confirmation
-                macd_bullish = macd > macd_signal
-                macd_bearish = macd < macd_signal
-
-                # RSI trend confirmation (loosen bearish criteria, increase sensitivity to downside)
-                rsi_bullish = rsi > 55
-                rsi_bearish = rsi < 48
-
-                # Combined trend score (-1 to 1)
-                trend_factors = [
-                    1 if ema_bullish else -1 if ema_bearish else 0,
-                    1 if macd_bullish else -1 if macd_bearish else 0,
-                    1 if rsi_bullish else -1 if rsi_bearish else 0
-                ]
-                trend_score = sum(trend_factors) / len(trend_factors)
-
-                # Loosen bearish threshold: easier to identify as bearish
-                if trend_score > 0.33:
-                    trend_direction = 'bullish'
-                    trend = 'up'
-                elif trend_score < -0.20:
-                    trend_direction = 'bearish'
-                    trend = 'down'
-                else:
-                    trend_direction = 'neutral'
-                    trend = 'sideways'
-
-                # === 2. Trend strength analysis ===
-                # ADX strength evaluation
-                if adx > 35:
-                    adx_strength = 'very_strong'
-                elif adx > 25:
-                    adx_strength = 'strong'
-                elif adx > 20:
-                    adx_strength = 'moderate'
-                else:
-                    adx_strength = 'weak'
-
-                # Price position analysis (20-period highs/lows)
-                highest_20 = recent_data['high'].max()
-                lowest_20 = recent_data['low'].min()
-                price_position = (close - lowest_20) / (highest_20 - lowest_20 + 0.0001)
-
-                # === 3. Momentum analysis ===
-                # Price momentum (5-period ROC)
-                price_momentum = ((close - tf_dataframe['close'].shift(5).iloc[-1]) /
-                                tf_dataframe['close'].shift(5).iloc[-1] * 100) if len(tf_dataframe) > 5 else 0
-
-                # RSI momentum
-                rsi_momentum = rsi - tf_dataframe['rsi_14'].shift(3).iloc[-1] if len(tf_dataframe) > 3 else 0
-
-                if price_momentum > 2 and rsi_momentum > 5:
-                    momentum = 'strong_bullish'
-                elif price_momentum > 0.5 and rsi_momentum > 0:
-                    momentum = 'bullish'
-                elif price_momentum < -2 and rsi_momentum < -5:
-                    momentum = 'strong_bearish'
-                elif price_momentum < -0.5 and rsi_momentum < 0:
-                    momentum = 'bearish'
-                else:
-                    momentum = 'neutral'
-
-                # === 4. Key position identification ===
-                is_top = price_position > 0.85 and rsi > 70
-                is_bottom = price_position < 0.15 and rsi < 30
-
-                # === 5. Confirmation signal strength evaluation ===
-                confirmation_factors = [
-                    1 if ema_bullish or ema_bearish else 0,  # EMA alignment confirmation
-                    1 if abs(rsi - 50) > 10 else 0,          # RSI direction clear
-                    1 if adx > 20 else 0,                    # Has trend
-                    1 if abs(price_momentum) > 1 else 0      # Momentum clear
-                ]
-                confirmation_strength = sum(confirmation_factors) / len(confirmation_factors)
-
-                # === Assemble results ===
-                mtf_analysis[tf] = {
-                    'trend': trend,
-                    'trend_direction': trend_direction,
-                    'trend_strength': adx_strength,
-                    'trend_score': trend_score,  # -1 to 1
-                    'rsi': rsi,
-                    'adx': adx,
-                    'price_position': price_position,
-                    'price_momentum': price_momentum,
-                    'rsi_momentum': rsi_momentum,
-                    'momentum': momentum,
-                    'is_top': is_top,
-                    'is_bottom': is_bottom,
-                    'ema_alignment': trend_direction,
-                    'confirmation_strength': confirmation_strength,  # 0 to 1
-                    'macd_trend': 'bullish' if macd_bullish else 'bearish' if macd_bearish else 'neutral'
-                }
-
-                logger.debug(f"MTF {tf}: {trend_direction} (Strength:{adx_strength}, Position:{price_position:.2f})")
-
-            except Exception as e:
-                logger.warning(f"MTF {tf} analysis failed: {e}")
-                mtf_analysis[tf] = self._get_default_tf_analysis()
-
-        # === Multi-timeframe consistency check ===
-        if len(mtf_analysis) >= 2:
-            mtf_analysis['mtf_consensus'] = self._calculate_mtf_consensus(mtf_analysis, timeframes)
-
-        return mtf_analysis
-    
-    def _get_default_tf_analysis(self) -> Dict:
-        """Return default timeframe analysis results"""
-        return {
-            'trend': 'unknown',
-            'trend_direction': 'neutral',
-            'trend_strength': 'weak',
-            'trend_score': 0,
-            'rsi': 50,
-            'adx': 20,
-            'price_position': 0.5,
-            'price_momentum': 0,
-            'rsi_momentum': 0,
-            'momentum': 'neutral',
-            'is_top': False,
-            'is_bottom': False,
-            'ema_alignment': 'neutral',
-            'confirmation_strength': 0,
-            'macd_trend': 'neutral'
-        }
-    
-    def _calculate_mtf_consensus(self, mtf_analysis: Dict, timeframes: Dict) -> Dict:
-        """Calculate multi-timeframe consistency consensus"""
-
-        # Weighted trend scoring
-        weighted_trend_score = 0
-        weighted_confirmation = 0
-        total_weight = 0
-
-        bullish_tfs = []
-        bearish_tfs = []
-        neutral_tfs = []
-
-        for tf, weight_config in timeframes.items():
-            if tf in mtf_analysis and tf != 'mtf_consensus':
-                analysis = mtf_analysis[tf]
-                weight = weight_config['weight']
-
-                # Accumulate weighted scores
-                trend_score = analysis.get('trend_score', 0)
-                confirmation = analysis.get('confirmation_strength', 0)
-                
-                weighted_trend_score += trend_score * weight
-                weighted_confirmation += confirmation * weight
-                total_weight += weight
-                
-                # Record trends of each timeframe
-                direction = analysis.get('trend_direction', 'neutral')
-                if direction == 'bullish':
-                    bullish_tfs.append(tf)
-                elif direction == 'bearish':
-                    bearish_tfs.append(tf)
-                else:
-                    neutral_tfs.append(tf)
-        
-        # Normalize weights
-        if total_weight > 0:
-            weighted_trend_score /= total_weight
-            weighted_confirmation /= total_weight
-        
-        # Consistency rating
-        total_tfs = len(bullish_tfs) + len(bearish_tfs) + len(neutral_tfs)
-        if total_tfs == 0:
-            consensus_strength = 0
-            consensus_direction = 'neutral'
-        else:
-            bullish_ratio = len(bullish_tfs) / total_tfs
-            bearish_ratio = len(bearish_tfs) / total_tfs
-            
-            if bullish_ratio >= 0.75:
-                consensus_strength = 'very_strong'
-                consensus_direction = 'bullish'
-            elif bullish_ratio >= 0.5:
-                consensus_strength = 'moderate'
-                consensus_direction = 'bullish'
-            elif bearish_ratio >= 0.75:
-                consensus_strength = 'very_strong'
-                consensus_direction = 'bearish'
-            elif bearish_ratio >= 0.5:
-                consensus_strength = 'moderate'
-                consensus_direction = 'bearish'
-            else:
-                consensus_strength = 'weak'
-                consensus_direction = 'neutral'
-        
-        return {
-            'weighted_trend_score': weighted_trend_score,  # -1 to 1
-            'weighted_confirmation': weighted_confirmation, # 0 to 1
-            'consensus_direction': consensus_direction,
-            'consensus_strength': consensus_strength,
-            'bullish_timeframes': bullish_tfs,
-            'bearish_timeframes': bearish_tfs,
-            'neutral_timeframes': neutral_tfs,
-            'alignment_ratio': max(bullish_ratio, bearish_ratio) if total_tfs > 0 else 0
-        }
-    
     def get_dataframe_with_indicators(self, pair: str, timeframe: str = None) -> DataFrame:
         """Get dataframe with complete indicators"""
         if timeframe is None:
             timeframe = self.timeframe
 
+        required_indicators = [
+            'rsi_14', 'adx', 'atr_p', 'macd', 'macd_signal',
+            'volume_ratio', 'trend_strength', 'momentum_score',
+        ]
         try:
+            # Callbacks already have Freqtrade's analyzed, indicator-enriched
+            # candles. Reuse them instead of recalculating the entire indicator
+            # pipeline from raw OHLCV on every position-adjustment callback.
+            analyzed_dataframe, _ = self.dp.get_analyzed_dataframe(pair, timeframe)
+            if not analyzed_dataframe.empty:
+                if all(column in analyzed_dataframe.columns for column in required_indicators):
+                    return analyzed_dataframe
+
             # Get raw data
             dataframe = self.dp.get_pair_dataframe(pair, timeframe)
             if dataframe.empty:
                 return dataframe
 
-            # Check if indicators need to be calculated
-            required_indicators = ['rsi_14', 'adx', 'atr_p', 'macd', 'macd_signal', 'volume_ratio', 'trend_strength', 'momentum_score']
+            # Fallback for startup contexts where the analyzed frame is not
+            # available yet.
             missing_indicators = [indicator for indicator in required_indicators if indicator not in dataframe.columns]
 
             if missing_indicators:
@@ -5095,130 +4803,34 @@ Switch reason: {reason}
             logger.debug(f"Trend strength calculation failed: {e}")
             return 1.0
     
-    def calculate_dynamic_stoploss(self, signal_quality_grade: str, leverage: int, current_atr: float, 
-                                 pair: str = None, dataframe: DataFrame = None) -> float:
-        """
-        🧠 Deeply Optimized Dynamic Stop-Loss Calculation System V3.1 - Using a Unified Risk Framework
-        
-        Core concept: Finding the optimal balance between risk control and trend following.
-        
-        Main formula:
-        Dynamic_StopLoss = (Base_Risk × Leverage_Factor) + ATR_Component × (Trend_Factor × Quality_Adj)
-        """
+    def calculate_dynamic_stoploss(self, signal_quality_grade: str, current_atr: float,
+                                   pair: str = None, dataframe: DataFrame = None) -> float:
+        """Return a conservative, regime-capped trade-profit stop trigger."""
         try:
-            # Obtain a unified risk factor
-            risk_factors = self.calculate_unified_risk_factors(
-                pair=pair,
-                dataframe=dataframe,
-                leverage=leverage,
-                current_atr=current_atr
+            regime = (
+                self.regime_manager.classify_market_regime(dataframe)
+                if dataframe is not None and not dataframe.empty
+                else 'transition'
             )
-            
-            # Basic stop loss (currency risk × leverage adjustment)
-            base_stoploss = risk_factors['base_risk'] * risk_factors['leverage_factor']
-            
-            # ATR dynamic component (additive rather than multiplicative)
-            atr_component = 0.0
-            if current_atr > 0:
-                atr_component = current_atr * risk_factors['atr_factor']
-                # Relaxing the ATR contribution cap provides more buffer for volatile market conditions.
-                atr_component = min(atr_component, 0.18)
-            
-            # Additional trend confirmation adjustments
-            trend_adjustment = risk_factors['trend_factor']
-            if dataframe is not None and len(dataframe) > 5:
-                current_candle = dataframe.iloc[-1]
-                ema_8 = current_candle.get('ema_8', 0)
-                ema_21 = current_candle.get('ema_21', 0)
-                ema_50 = current_candle.get('ema_50', 0)
-                
-                # EMA alignment confirms trend
-                if ema_8 > ema_21 > ema_50 or ema_8 < ema_21 < ema_50:
-                    trend_adjustment *= 1.1  # 趋势确认，额外10%空间
-            
-            # Signal quality adjustment
-            QUALITY_ADJUSTMENTS = {
-                'high_confidence': 1.2,       # High-quality signal, 20% more space
-                'medium_confidence': 1.0,     # Standard
-                'low_confidence': 0.85,       # Low-quality signal, 15% tighter
-                'very_low_confidence': 0.7    # Very low-quality signal, 30% tighter
-            }
-            quality_adjustment = QUALITY_ADJUSTMENTS.get(signal_quality_grade, 1.0)
-            
-            # Comprehensive calculations (mixed addition and multiplication)
-            # Basic stop loss + ATR contribution, then apply trend and quality adjustments.
-            dynamic_stoploss = base_stoploss + atr_component
-            dynamic_stoploss *= trend_adjustment * quality_adjustment
-            
-            # 🔧 Meme Coin Optimization: Based on Account Stop-Loss Ratio (freqtrade Standard)
-            # Return value meaning: The stop loss is triggered when the account loses X%, corresponding to a price fluctuation of X% / leverage.
-            # For example: 14x leverage, account stop loss -20% → price fluctuation 1.43%
-
-            # Set the account stop-loss range based on signal quality (individual position risk control)
-            QUALITY_ACCOUNT_STOPLOSS = {
-                'high_confidence': 0.25,      # 25% account stop loss (high-quality accounts allow for more room to maneuver)
-                'medium_confidence': 0.20,    # 20% account stop loss (standard)
-                'low_confidence': 0.15,       # 15% account stop loss (low-quality accounts tighten)
-                'very_low_confidence': 0.12   # 12% account stop loss (very low-quality accounts tighten)
-            }
-
-            base_account_stop = QUALITY_ACCOUNT_STOPLOSS.get(signal_quality_grade, 0.20)
-
-            # Volatility adjustment (widen stop-loss when ATR is high)
-            if atr_component > 0.08:  # Highly volatile environment
-                volatility_adjustment = 1.15
-            elif atr_component > 0.05:  # Medium fluctuations
-                volatility_adjustment = 1.08
-            else:  # Low volatility
-                volatility_adjustment = 1.0
-
-            min_account_stoploss = base_account_stop * volatility_adjustment
-
-            # Apply boundary
-            final_stoploss = max(dynamic_stoploss, min_account_stoploss)
-
-            # Absolute maximum account stop-loss limit (isolated margin protection)
-            # Avoid single transaction loss of too much margin
-            max_account_loss = 0.35  # 35% account stop loss ceiling
-            final_stoploss = min(final_stoploss, max_account_loss)
-            
-            # Detailed log recording and verification
-            self._verify_stoploss_calculation(
-                pair=pair,
-                leverage=leverage,
-                final_stoploss=final_stoploss,
-                risk_factors=risk_factors,
-                components={
-                    'base_stoploss': base_stoploss,
-                    'atr_component': atr_component,
-                    'trend_adjustment': trend_adjustment,
-                    'quality_adjustment': quality_adjustment
-                }
+            profile = self.regime_manager.regime_configs.get(
+                regime, self.regime_manager.regime_configs['transition']
             )
-            
-            self._log_message(
-                f"💰 Dynamic Stop Loss V3.1 [{leverage}x Leverage] {pair or 'Unknown'}: "
-                f"Currency={risk_factors['asset_type']} | "
-                f"Base={base_stoploss:.1%} | "
-                f"ATR Contribution={atr_component:.1%} | "
-                f"Trend={trend_adjustment:.2f} | "
-                f"Quality={quality_adjustment:.2f} | "
-                f"Final={final_stoploss:.1%}",
-                importance="summary"
-            )
-            
-            return final_stoploss
-            
-        except Exception as e:
-            logger.error(f"Dynamic stop loss calculation exception {pair}: {e}", exc_info=True)
-            # Safe stop loss in exceptional circumstances (provide sufficient space to avoid slippage losses)
-            if leverage <= 10:
-                return 0.18  # 18%
-            elif leverage <= 20:
-                return 0.24  # 24%
-            else:
-                return 0.30  # 30%
-    
+            trade_loss_cap = float(profile['max_loss'])
+            quality_factor = {
+                'high_confidence': 1.0,
+                'medium_confidence': 0.90,
+                'low_confidence': 0.75,
+                'very_low_confidence': 0.60,
+            }.get(signal_quality_grade, 0.75)
+            atr_value = pd.to_numeric(current_atr, errors='coerce')
+            atr_value = float(atr_value) if pd.notna(atr_value) else 0.02
+            volatility_factor = 0.75 if atr_value >= 0.04 else 0.90 if atr_value >= 0.025 else 1.0
+            final_stoploss = min(trade_loss_cap, trade_loss_cap * quality_factor * volatility_factor)
+            return max(0.01, final_stoploss)
+        except Exception as exc:
+            logger.error(f"Dynamic stop loss calculation failed {pair}: {exc}")
+            return 0.02
+
     def calculate_dynamic_rsi_thresholds(self, dataframe: DataFrame) -> Dict[str, pd.Series]:
         """
         🎯 RSI Dynamic Threshold System - Intelligently Adjusts Thresholds Based on Market Environment
@@ -5294,24 +4906,21 @@ Switch reason: {reason}
             dynamic_overbought = dynamic_overbought.clip(self.rsi_short_min, 98)
             dynamic_oversold = dynamic_oversold.clip(2, self.rsi_long_max)
         
-        # === Time environment adjustment ===
-        try:
-            current_hour = datetime.now(timezone.utc).hour
-
-            # US market open time (higher volatility, tighten thresholds)
-            if 14 <= current_hour <= 16:
-                time_adjustment = 2
-            # Asian late night (poor liquidity, widen thresholds)
-            elif 3 <= current_hour <= 6:
-                time_adjustment = -3
-            else:
-                time_adjustment = 0
-
+        # Use each candle's UTC hour so historical thresholds stay causal and
+        # independent of the wall-clock time when a backtest is run.
+        if 'date' in dataframe.columns:
+            hours = pd.to_datetime(dataframe['date'], utc=True, errors='coerce').dt.hour
+            time_adjustment = pd.Series(
+                np.select(
+                    [hours.between(14, 16), hours.between(3, 6)],
+                    [2.0, -3.0],
+                    default=0.0,
+                ),
+                index=dataframe.index,
+                dtype=float,
+            )
             dynamic_overbought = dynamic_overbought + time_adjustment
             dynamic_oversold = dynamic_oversold - time_adjustment
-            
-        except Exception:
-            pass  # Ignore when time adjustment fails
         
         # === Ensure Series format is correct ===
         if not isinstance(dynamic_overbought, pd.Series):
@@ -5485,9 +5094,6 @@ Switch reason: {reason}
             logger.warning(f"Duplicate index detected, cleaning and resetting index: {pair}")
             dataframe = dataframe[~dataframe.index.duplicated(keep='first')].reset_index(drop=True)
 
-        # Save original index
-        original_index = dataframe.index.copy()
-
         # Ensure sufficient data for indicator calculation
         if len(dataframe) < 50:
             logger.warning(f"Insufficient data length {pair}: {len(dataframe)} < 50")
@@ -5521,21 +5127,27 @@ Switch reason: {reason}
         # Temporarily disable caching to ensure stability
         # self.cache_indicators(pair, len(dataframe), dataframe)
 
-        # === Check trading style switching ===
-        try:
-            self.check_and_switch_trading_style(dataframe)
-        except Exception as e:
-            logger.warning(f"Trading style check failed: {e}")
+        # Backtests pass the full historical frame here. Updating mutable
+        # strategy state from its final candle would affect earlier trades.
+        runmode = getattr(getattr(self, 'dp', None), 'runmode', None)
+        runmode = getattr(runmode, 'value', runmode)
+        if runmode not in {'backtest', 'hyperopt'}:
+            try:
+                self.check_and_switch_market_regime(dataframe)
+            except Exception as e:
+                logger.warning(f"Market regime check failed: {e}")
 
-        # Get order book data
+        # A live order-book snapshot describes only the current moment. Keep
+        # historical rows neutral and attach the snapshot only to the newest
+        # row; copying it across the full dataframe leaks current state into
+        # historical candles and makes backtests nondeterministic.
         pair = metadata['pair']
-        try:
-            orderbook_data = self.get_market_orderbook(pair)
-            if not orderbook_data:
-                orderbook_data = {}
-        except Exception as e:
-            logger.warning(f"Failed to get order book data {pair}: {e}")
-            orderbook_data = {}
+        orderbook_data = self._get_default_orderbook()
+        if self._is_live_mode():
+            try:
+                orderbook_data = self.get_market_orderbook(pair) or orderbook_data
+            except Exception as e:
+                logger.warning(f"Failed to get order book data {pair}: {e}")
 
         # Ensure required order book fields always exist
         required_ob_fields = {
@@ -5554,17 +5166,18 @@ Switch reason: {reason}
             'sell_pressure': 0.5   # Add sell pressure indicator
         }
 
-        # Batch add order book data to avoid DataFrame fragmentation
-        ob_columns = {}
+        # Batch add order-book columns to avoid DataFrame fragmentation.
+        # Defaults are used for candles without a matching historical book.
+        ob_columns = {
+            f'ob_{key}': np.full(len(dataframe), default_value, dtype=float)
+            for key, default_value in required_ob_fields.items()
+        }
         for key, default_value in required_ob_fields.items():
             value = orderbook_data.get(key, default_value)
-            if isinstance(value, (int, float, np.number)):
-                ob_columns[f'ob_{key}'] = value
-            else:
-                # For non-numeric types, use default value
-                ob_columns[f'ob_{key}'] = default_value
+            if len(dataframe) and self._is_live_mode() and isinstance(value, (int, float, np.number)):
+                ob_columns[f'ob_{key}'][-1] = float(value)
 
-        # Add all order book columns at once, using concat to avoid DataFrame fragmentation
+        # Add all order book columns at once.
         if ob_columns:
             ob_df = pd.DataFrame(ob_columns, index=dataframe.index)
             dataframe = pd.concat([dataframe, ob_df], axis=1)
@@ -5575,17 +5188,25 @@ Switch reason: {reason}
         else:
             dataframe['market_state'] = 'sideways'
 
-        # Multi-timeframe analysis - Only calculate when enabled, to avoid delays
+        # Align 1h data in populate_indicators, then reuse it for entries/exits.
+        hourly_data = self._get_causal_hourly_dataframe(pair, dataframe)
         if self.use_mtf_entry_filter:
-            mtf_analysis = self.analyze_multi_timeframe(dataframe, metadata)
-            dataframe = self.apply_mtf_analysis_to_dataframe(dataframe, mtf_analysis, metadata)
+            dataframe = self._populate_causal_mtf_indicators(dataframe, metadata, hourly_data)
         else:
             # MTF is disabled, use default values to avoid calculation delays
             dataframe['mtf_consensus_direction'] = 'neutral'
             dataframe['mtf_consensus_strength'] = 'weak'
             dataframe['mtf_trend_score'] = 0.0
+            dataframe['mtf_strength_score'] = 0.0
+            dataframe['mtf_confirmation_score'] = 0.0
+            dataframe['mtf_alignment_ratio'] = 0.0
+            dataframe['mtf_momentum_consistency'] = 0.0
             dataframe['mtf_long_filter'] = 1  # Allow all long signals
             dataframe['mtf_short_filter'] = 1  # Allow all short signals
+            dataframe['h1_available'] = hourly_data['h1_close'].notna()
+            dataframe['h1_bullish_reversal'] = hourly_data['h1_bullish_reversal'].fillna(False).astype(bool)
+            dataframe['h1_bearish_reversal'] = hourly_data['h1_bearish_reversal'].fillna(False).astype(bool)
+            dataframe['h1_trend_weakening'] = hourly_data['h1_trend_weakening'].fillna(False).astype(bool)
 
         # Composite signal strength (Enhanced version)
         dataframe['signal_strength'] = self.calculate_enhanced_signal_strength(dataframe)
@@ -5594,6 +5215,11 @@ Switch reason: {reason}
         if dataframe.index.duplicated().any():
             logger.warning(f"Duplicate index found in final check, cleaning: {pair}")
             dataframe = dataframe[~dataframe.index.duplicated(keep='first')]
+
+        # Consolidate indicator columns before adding the final derived features.
+        # Keeping the existing copy here avoids fragmentation warnings in the
+        # RSI and EMA validation assignments below.
+        dataframe = dataframe.copy()
 
         # === 🎯 Add dynamic RSI threshold system ===
         # Called after all basic indicators are calculated, ensuring complete trend_strength, atr_p and other dependency indicators
@@ -5619,10 +5245,11 @@ Switch reason: {reason}
             dataframe['rsi_sentiment_adj'] = dynamic_rsi_thresholds['sentiment_adj']
             dataframe['rsi_volume_adj'] = dynamic_rsi_thresholds['volume_adj']
 
-            self._log_message(
-                f"✅ Dynamic RSI threshold system activated - {metadata['pair']}",
-                importance="summary"
-            )
+            if not self._is_backtest_mode():
+                self._log_message(
+                    f"✅ Dynamic RSI threshold system activated - {metadata['pair']}",
+                    importance="summary"
+                )
 
         except Exception as e:
             logger.warning(f"Dynamic RSI threshold calculation failed, using default values: {e}")
@@ -5654,10 +5281,11 @@ Switch reason: {reason}
             strong_signals = ema_cross_validation['strong_golden_cross'].sum() + ema_cross_validation['strong_death_cross'].sum()
             weak_signals = ema_cross_validation['weak_golden_cross'].sum() + ema_cross_validation['weak_death_cross'].sum()
 
-            self._log_message(
-                f"✅ EMA cross filter activated - {metadata['pair']}: {strong_signals} strong signals, {weak_signals} weak signals (filtered)",
-                importance="summary"
-            )
+            if not self._is_backtest_mode():
+                self._log_message(
+                    f"✅ EMA cross filter activated - {metadata['pair']}: {strong_signals} strong signals, {weak_signals} weak signals (filtered)",
+                    importance="summary"
+                )
 
         except Exception as e:
             logger.warning(f"EMA cross validation calculation failed, using basic signals: {e}")
@@ -5666,9 +5294,6 @@ Switch reason: {reason}
             dataframe['ema_strong_death_cross'] = (dataframe['ema_8'] < dataframe['ema_21']) & (dataframe['ema_8'].shift(1) >= dataframe['ema_21'].shift(1))
             dataframe['ema_bullish_score'] = 3
             dataframe['ema_bearish_score'] = 3
-
-        # Performance optimization: Defragment DataFrame to avoid PerformanceWarning
-        dataframe = dataframe.copy()
 
         # === New indicators (2024 latest research) ===
 
@@ -5736,216 +5361,6 @@ Switch reason: {reason}
             return strength_mapping.get(trend_strength.lower(), 0)
 
         return 0
-    
-    def apply_mtf_analysis_to_dataframe(self, dataframe: DataFrame, mtf_analysis: dict, metadata: dict) -> DataFrame:
-        """🕐 Apply enhanced MTF multi-timeframe confirmation mechanism"""
-
-        # === Get MTF consensus data ===
-        mtf_consensus = mtf_analysis.get('mtf_consensus', {})
-
-        # Use new weighted scoring system
-        mtf_trend_score = mtf_consensus.get('weighted_trend_score', 0)  # -1 to 1
-        mtf_strength_score = mtf_consensus.get('weighted_confirmation', 0)  # 0 to 1
-        consensus_direction = mtf_consensus.get('consensus_direction', 'neutral')
-        consensus_strength = mtf_consensus.get('consensus_strength', 'weak')
-        alignment_ratio = mtf_consensus.get('alignment_ratio', 0)
-
-        # === MTF confirmation level system ===
-        # Very strong confirmation: 75% or more timeframes aligned
-        mtf_very_strong_bull = (
-            (consensus_direction == 'bullish') &
-            (consensus_strength == 'very_strong') &
-            (mtf_trend_score > 0.5)
-        )
-
-        mtf_very_strong_bear = (
-            (consensus_direction == 'bearish') &
-            (consensus_strength == 'very_strong') &
-            (mtf_trend_score < -0.5)
-        )
-
-        # Moderate confirmation: 50% or more timeframes aligned
-        mtf_moderate_bull = (
-            (consensus_direction == 'bullish') &
-            (consensus_strength in ['moderate', 'very_strong']) &
-            (mtf_trend_score > 0.2)
-        )
-
-        mtf_moderate_bear = (
-            (consensus_direction == 'bearish') &
-            (consensus_strength in ['moderate', 'very_strong']) &
-            (mtf_trend_score < -0.2)
-        )
-
-        # === Risk scoring system ===
-        # Risk assessment based on RSI position in each timeframe
-        mtf_risk_score = 0
-        total_weight = 0
-
-        timeframe_weights = {'15m': 0.35, '1h': 0.30, '4h': 0.25, '1d': 0.10}
-
-        for tf, weight in timeframe_weights.items():
-            if tf in mtf_analysis:
-                analysis = mtf_analysis[tf]
-                rsi = analysis.get('rsi', 50)
-                price_position = analysis.get('price_position', 0.5)
-
-                # Risk score calculation
-                if rsi > 75 and price_position > 0.8:  # Overbought and at high position
-                    mtf_risk_score += weight * 1
-                elif rsi < 25 and price_position < 0.2:  # Oversold and at low position
-                    mtf_risk_score -= weight * 1
-
-                total_weight += weight
-
-        if total_weight > 0:
-            mtf_risk_score /= total_weight
-
-        # === Momentum consistency scoring ===
-        # Check if momentum direction is consistent across timeframes
-        bullish_momentum_count = 0
-        bearish_momentum_count = 0
-        total_tf_count = 0
-
-        for tf in ['3m', '5m', '1h', '4h']:
-            if tf in mtf_analysis:
-                momentum = mtf_analysis[tf].get('momentum', 'neutral')
-                if momentum in ['bullish', 'strong_bullish']:
-                    bullish_momentum_count += 1
-                elif momentum in ['bearish', 'strong_bearish']:
-                    bearish_momentum_count += 1
-                total_tf_count += 1
-
-        momentum_consistency = 0
-        if total_tf_count > 0:
-            bullish_ratio = bullish_momentum_count / total_tf_count
-            bearish_ratio = bearish_momentum_count / total_tf_count
-            momentum_consistency = max(bullish_ratio, bearish_ratio)
-
-        # === MTF signal filter (optimized version) ===
-        # Bullish signal filter
-        mtf_long_filter = (
-            (mtf_trend_score > 0.1) |  # Slightly bullish is enough, lower threshold
-            mtf_moderate_bull |        # or moderate confirmation
-            (momentum_consistency > 0.5)  # or good momentum consistency
-        )
-
-        # Bearish signal filter
-        mtf_short_filter = (
-            (mtf_trend_score < -0.1) |  # Slightly bearish is enough
-            mtf_moderate_bear |         # or moderate confirmation
-            (momentum_consistency > 0.5)  # or good momentum consistency
-        )
-
-        # === High quality MTF signals (strict conditions) ===
-        mtf_strong_bull = mtf_very_strong_bull & (momentum_consistency > 0.75)
-        mtf_strong_bear = mtf_very_strong_bear & (momentum_consistency > 0.75)
-
-        # === Get key support and resistance levels ===
-        # Use 1-hour and 4-hour timeframe price positions
-        h1_data = mtf_analysis.get('1h', {})
-        h4_data = mtf_analysis.get('4h', {})
-
-        # Estimate support and resistance (based on price position)
-        current_close = dataframe['close'].iloc[-1] if not dataframe.empty else 0
-        h1_price_pos = h1_data.get('price_position', 0.5)
-        h4_price_pos = h4_data.get('price_position', 0.5)
-
-        # Simplified support and resistance calculation
-        estimated_range = current_close * 0.02  # 2% estimation range
-        h1_support = current_close - estimated_range * h1_price_pos
-        h1_resistance = current_close + estimated_range * (1 - h1_price_pos)
-
-        # === Apply enhanced MTF data to DataFrame ===
-        h4_support = current_close - estimated_range * h4_price_pos
-        h4_resistance = current_close + estimated_range * (1 - h4_price_pos)
-
-        # Calculate MTF confirmation score (comprehensive scoring)
-        mtf_confirmation_score = (
-            mtf_strength_score * 0.4 +      # 40% confirmation strength
-            momentum_consistency * 0.3 +     # 30% momentum consistency
-            alignment_ratio * 0.3            # 30% timeframe alignment ratio
-        )
-
-        mtf_columns = {
-            # === Core MTF scoring ===
-            'mtf_trend_score': self._safe_series(mtf_trend_score, len(dataframe)),  # -1 to 1
-            'mtf_strength_score': self._safe_series(mtf_strength_score, len(dataframe)),  # 0 to 1
-            'mtf_risk_score': self._safe_series(mtf_risk_score, len(dataframe)),  # -1 to 1
-            'mtf_confirmation_score': self._safe_series(mtf_confirmation_score, len(dataframe)),  # 0 to 1
-
-            # === MTF consensus information ===
-            'mtf_consensus_direction': self._safe_series(consensus_direction, len(dataframe)),
-            'mtf_consensus_strength': self._safe_series(consensus_strength, len(dataframe)),
-            'mtf_alignment_ratio': self._safe_series(alignment_ratio, len(dataframe)),
-            'mtf_momentum_consistency': self._safe_series(momentum_consistency, len(dataframe)),
-
-            # === MTF signal filters (new version) ===
-            'mtf_long_filter': self._safe_series(1 if mtf_long_filter else 0, len(dataframe)),
-            'mtf_short_filter': self._safe_series(1 if mtf_short_filter else 0, len(dataframe)),
-
-            # === MTF strong signals (strict conditions) ===
-            'mtf_strong_bull': self._safe_series(1 if mtf_strong_bull else 0, len(dataframe)),
-            'mtf_strong_bear': self._safe_series(1 if mtf_strong_bear else 0, len(dataframe)),
-
-            # === MTF grade signals ===
-            'mtf_very_strong_bull': self._safe_series(1 if mtf_very_strong_bull else 0, len(dataframe)),
-            'mtf_very_strong_bear': self._safe_series(1 if mtf_very_strong_bear else 0, len(dataframe)),
-            'mtf_moderate_bull': self._safe_series(1 if mtf_moderate_bull else 0, len(dataframe)),
-            'mtf_moderate_bear': self._safe_series(1 if mtf_moderate_bear else 0, len(dataframe)),
-
-            # === Key price levels (enhanced version) ===
-            'h1_support': self._safe_series(h1_support, len(dataframe)),
-            'h1_resistance': self._safe_series(h1_resistance, len(dataframe)),
-            'h4_support': self._safe_series(h4_support, len(dataframe)),
-            'h4_resistance': self._safe_series(h4_resistance, len(dataframe)),
-
-            # === Position relationships (dynamic calculation) ===
-            'near_h1_support': (abs(dataframe['close'] - h1_support) / dataframe['close'] < 0.005).astype(int),
-            'near_h1_resistance': (abs(dataframe['close'] - h1_resistance) / dataframe['close'] < 0.005).astype(int),
-            'near_h4_support': (abs(dataframe['close'] - h4_support) / dataframe['close'] < 0.01).astype(int),
-            'near_h4_resistance': (abs(dataframe['close'] - h4_resistance) / dataframe['close'] < 0.01).astype(int)
-        }
-
-        # MTF analysis log recording
-        if consensus_strength != 'weak':
-            pair = metadata.get('pair', 'UNKNOWN')
-            bullish_tfs = mtf_consensus.get('bullish_timeframes', [])
-            bearish_tfs = mtf_consensus.get('bearish_timeframes', [])
-            neutral_tfs = mtf_consensus.get('neutral_timeframes', [])
-
-            self.event_log.info(
-                "mtf_confirmation",
-                pair=pair,
-                consensus=consensus_direction,
-                strength=consensus_strength,
-                trend_score=f"{mtf_trend_score:.2f}",
-                strength_score=f"{mtf_strength_score:.2f}",
-                momentum_consistency=f"{momentum_consistency:.2f}",
-                bullish_tfs=bullish_tfs,
-                bearish_tfs=bearish_tfs,
-                neutral_tfs=neutral_tfs,
-                confirmation_score=f"{mtf_confirmation_score:.2f}",
-            )
-
-        # Add all multi-timeframe columns at once, using concat to avoid DataFrame fragmentation
-        if mtf_columns:
-            # Process Series and scalar values
-            processed_columns = {}
-            for col_name, value in mtf_columns.items():
-                if isinstance(value, pd.Series):
-                    # Ensure Series length matches dataframe
-                    if len(value) == len(dataframe):
-                        processed_columns[col_name] = value.values
-                    else:
-                        processed_columns[col_name] = value
-                else:
-                    processed_columns[col_name] = value
-
-            mtf_df = pd.DataFrame(processed_columns, index=dataframe.index)
-            dataframe = pd.concat([dataframe, mtf_df], axis=1)
-
-        return dataframe
     
     def calculate_enhanced_signal_strength(self, dataframe: DataFrame) -> pd.Series:
         """Calculate the enhanced overall signal strength"""
@@ -6762,6 +6177,11 @@ Switch reason: {reason}
 
         # 🔧 Fixed index alignment issue: Reset indices to consecutive integers to ensure alignment remains after all NumPy operations.
         dataframe = dataframe.reset_index(drop=True)
+        dataframe['enter_long'] = 0
+        dataframe['enter_short'] = 0
+        dataframe['enter_tag'] = ''
+        dataframe['_entry_tag_long'] = ''
+        dataframe['_entry_tag_short'] = ''
 
         # === 🔊 5-minute frame noise filtering (highest priority) ===
         # === Noise Filtering System ===
@@ -7002,37 +6422,21 @@ Switch reason: {reason}
             not_at_bottom
         )
         
-        # === 🌍 Market Status Perception System ===
-        market_regime_data = self._enhanced_market_regime_detection(dataframe)
-        current_regime = market_regime_data['regime']
-        regime_confidence = market_regime_data['confidence']
-        signals_advice = market_regime_data['signals_advice']
-
-        # Record market status to a dataframe (for subsequent analysis).
-        dataframe.loc[:, 'market_regime'] = current_regime
-        dataframe.loc[:, 'regime_confidence'] = regime_confidence
-        
-        self._log_message(
-            f"📊 Market regime identification {metadata.get('pair', '')}: "
-            f"{current_regime} (Confidence:{regime_confidence:.1%}) | "
-            f"Recommended signals:{signals_advice.get('recommended_signals', [])} | "
-            f"Avoid signals:{signals_advice.get('avoid_signals', [])}",
-            importance="verbose"
-        )
-
-        recommended_signals = set(signals_advice.get('recommended_signals', []))
-
-        allow_relaxed_long_env = (
-            (regime_confidence < 0.45) or
-            ('RSI_Trend_Confirmation' in recommended_signals) or
-            ('EMA_Golden_Cross' in recommended_signals)
-        )
-        allow_relaxed_short_env = (
-            (regime_confidence < 0.45) or
-            ('RSI_Overbought_Fall' in recommended_signals) or
-            ('MACD_Bearish' in recommended_signals)
-        )
-
+        # Per-candle causal regime labels replace the old scalar-style approximation.
+        regime_data = self.regime_manager.classify_dataframe(dataframe)
+        dataframe['market_regime'] = regime_data['market_regime']
+        dataframe['regime_confidence'] = regime_data['regime_confidence']
+        atr_percentile = regime_data['atr_percentile']
+        adx = dataframe['adx']
+        low_volatility = atr_percentile <= 0.3
+        trending_up_regime = dataframe['market_regime'].eq('bull_trend')
+        trending_down_regime = dataframe['market_regime'].eq('bear_trend')
+        sideways_regime = dataframe['market_regime'].eq('range')
+        regime_recommends_rsi_long = trending_up_regime | (sideways_regime & low_volatility)
+        regime_recommends_rsi_short = trending_down_regime | (sideways_regime & low_volatility)
+        regime_recommends_macd_short = trending_down_regime
+        allow_relaxed_long_env = trending_up_regime | sideways_regime
+        allow_relaxed_short_env = trending_down_regime | sideways_regime
         noise_strength_series = noise_filters.get('signal_strength_adjustment', 1.0)
         if isinstance(noise_strength_series, pd.Series):
             noise_strength_series = noise_strength_series.reindex(dataframe.index, fill_value=1.0).astype(float)
@@ -7200,7 +6604,7 @@ Switch reason: {reason}
             rsi_fast_breakout
         ) & enhanced_market_check & strong_downtrend_protection  # ✅ Add downside protection
         dataframe.loc[rsi_trend_confirmation, 'enter_long'] = 1
-        dataframe.loc[rsi_trend_confirmation, 'enter_tag'] = 'RSI_Trend_Confirmation'
+        dataframe.loc[rsi_trend_confirmation, '_entry_tag_long'] = 'RSI_Trend_Confirmation'
 
         # 🎯 Signal 2: EMA golden cross signal - Deleted
         # Reason: Data analysis shows average win rate of only 33.0%, average return -0.72% (loss)
@@ -7305,23 +6709,19 @@ Switch reason: {reason}
         high_quality_short = rsi_overbought_fall & (rsi_short_score >= 7.5)  # 🔧 Optimize: Increase from 6.5 to 7.5, reduce low-quality shorts
 
         # Market state bonus: Lower quality requirements in recommended market conditions
-        if 'RSI_Trend_Confirmation' in recommended_signals:
-            regime_bonus_long = rsi_trend_confirmation & (rsi_long_score >= 5.5)  # Increase recommended environment requirement 🎯
-            high_quality_long = high_quality_long | regime_bonus_long
-
-        if 'RSI_Overbought_Fall' in recommended_signals:
-            regime_bonus_short = rsi_overbought_fall & (rsi_short_score >= 5.5)  # Increase recommended environment requirement 🎯
-            high_quality_short = high_quality_short | regime_bonus_short
-
+        regime_bonus_long = regime_recommends_rsi_long & rsi_trend_confirmation & (rsi_long_score >= 5.5)
+        high_quality_long = high_quality_long | regime_bonus_long
+        regime_bonus_short = regime_recommends_rsi_short & rsi_overbought_fall & (rsi_short_score >= 5.5)
+        high_quality_short = high_quality_short | regime_bonus_short
         dataframe.loc[high_quality_long, 'enter_long'] = 1
-        dataframe.loc[high_quality_long, 'enter_tag'] = 'RSI_Trend_Confirmation'
+        dataframe.loc[high_quality_long, '_entry_tag_long'] = 'RSI_Trend_Confirmation'
         dataframe.loc[high_quality_long, 'signal_quality'] = rsi_long_score
-        dataframe.loc[high_quality_long, 'market_regime_bonus'] = 'RSI_Trend_Confirmation' in recommended_signals
+        dataframe.loc[high_quality_long, 'market_regime_bonus'] = regime_recommends_rsi_long.loc[high_quality_long]
 
         dataframe.loc[high_quality_short, 'enter_short'] = 1
-        dataframe.loc[high_quality_short, 'enter_tag'] = 'RSI_Overbought_Fall'
+        dataframe.loc[high_quality_short, '_entry_tag_short'] = 'RSI_Overbought_Fall'
         dataframe.loc[high_quality_short, 'signal_quality'] = rsi_short_score
-        dataframe.loc[high_quality_short, 'market_regime_bonus'] = 'RSI_Overbought_Fall' in recommended_signals
+        dataframe.loc[high_quality_short, 'market_regime_bonus'] = regime_recommends_rsi_short.loc[high_quality_short]
 
         # 🎯 Signal 2: EMA death cross signal (enhanced filtering version)
         # === Death cross signal using EMA cross filter ===
@@ -7359,7 +6759,7 @@ Switch reason: {reason}
         ema_death_cross = ema_death_cross & (short_env_strict | (short_env_relaxed & allow_relaxed_short_env))
 
         dataframe.loc[ema_death_cross, 'enter_short'] = 1
-        dataframe.loc[ema_death_cross, 'enter_tag'] = 'EMA_Death_Cross_Filtered'
+        dataframe.loc[ema_death_cross, '_entry_tag_short'] = 'EMA_Death_Cross_Filtered'
 
 
         # 🎯 Signal 3: MACD bearish signal (enhanced leading confirmation version)
@@ -7478,10 +6878,8 @@ Switch reason: {reason}
         high_quality_macd = macd_bearish & (macd_score >= 7.5)  # ✅ Increase: 6.5→7.5
 
         # Market state bonus: Lower MACD requirements in strong downtrend (but still higher than original threshold)
-        if 'MACD_Bearish' in recommended_signals:
-            regime_bonus_macd = macd_bearish & (macd_score >= 6.5)  # ✅ Increase: 5.5→6.5
-            high_quality_macd = high_quality_macd | regime_bonus_macd
-
+        regime_bonus_macd = regime_recommends_macd_short & macd_bearish & (macd_score >= 6.5)
+        high_quality_macd = high_quality_macd | regime_bonus_macd
         # Reversal signal invalidation warning detection (calculated here so both reversal signals can use it)
         invalidation_signals = self.check_reversal_signal_invalidation(dataframe)
 
@@ -7496,9 +6894,9 @@ Switch reason: {reason}
         # Only retain short signals in non-strong bull market, avoid conflict with reversal signals
         macd_short_entries = high_quality_macd & (~strong_bull_market) & (~oversold_bear) & not_at_bottom
         dataframe.loc[macd_short_entries, 'enter_short'] = 1
-        dataframe.loc[macd_short_entries, 'enter_tag'] = 'MACD_Bearish'
+        dataframe.loc[macd_short_entries, '_entry_tag_short'] = 'MACD_Bearish'
         dataframe.loc[macd_short_entries, 'signal_quality'] = macd_score
-        dataframe.loc[macd_short_entries, 'market_regime_bonus'] = 'MACD_Bearish' in recommended_signals
+        dataframe.loc[macd_short_entries, 'market_regime_bonus'] = regime_recommends_macd_short.loc[macd_short_entries]
 
         # 🔄 MACD_Bearish reversal signal (only in strong bull market)
         # When MACD death cross appears in strong bull market, reverse to long
@@ -7523,7 +6921,7 @@ Switch reason: {reason}
 
         # Reversal signal long (changed from short to long)
         dataframe.loc[macd_bearish_reversal, 'enter_long'] = 1
-        dataframe.loc[macd_bearish_reversal, 'enter_tag'] = 'MACD_Bearish_Reversal'
+        dataframe.loc[macd_bearish_reversal, '_entry_tag_long'] = 'MACD_Bearish_Reversal'
         dataframe.loc[macd_bearish_reversal, 'signal_quality'] = macd_score
 
         # 🎯 Signal 4: Bollinger Band fake rejection true breakout signal (reversal modification)
@@ -7562,7 +6960,7 @@ Switch reason: {reason}
 
         # Reversal signal long (changed from short to long)
         dataframe.loc[bb_fake_rejection_breakout, 'enter_long'] = 1
-        dataframe.loc[bb_fake_rejection_breakout, 'enter_tag'] = 'BB_Fake_Rejection_Breakout'
+        dataframe.loc[bb_fake_rejection_breakout, '_entry_tag_long'] = 'BB_Fake_Rejection_Breakout'
 
         # 🚀 Signal 5: Strong trend following signal (new - utilize MTF strong trend for high win rate)
         # === Strong bullish trend following signal ===
@@ -7710,11 +7108,11 @@ Switch reason: {reason}
 
         # Apply strong trend following signals (high quality scoring)
         dataframe.loc[strong_bullish_follow, 'enter_long'] = 1
-        dataframe.loc[strong_bullish_follow, 'enter_tag'] = 'Strong_Bullish_Follow'
+        dataframe.loc[strong_bullish_follow, '_entry_tag_long'] = 'Strong_Bullish_Follow'
         dataframe.loc[strong_bullish_follow, 'signal_quality'] = 8.8  # High quality scoring
 
         dataframe.loc[strong_bearish_follow, 'enter_short'] = 1
-        dataframe.loc[strong_bearish_follow, 'enter_tag'] = 'Strong_Bearish_Follow'
+        dataframe.loc[strong_bearish_follow, '_entry_tag_short'] = 'Strong_Bearish_Follow'
         dataframe.loc[strong_bearish_follow, 'signal_quality'] = 8.8  # High quality scoring
 
         # Strong trend following signal logs
@@ -7776,7 +7174,7 @@ Switch reason: {reason}
         )
 
         dataframe.loc[volume_divergence_long, 'enter_long'] = 1
-        dataframe.loc[volume_divergence_long, 'enter_tag'] = 'Volume_Divergence_Long'
+        dataframe.loc[volume_divergence_long, '_entry_tag_long'] = 'Volume_Divergence_Long'
 
         # ================================
         # Short signals start
@@ -7825,7 +7223,7 @@ Switch reason: {reason}
         )
 
         dataframe.loc[rsi_rebound_short, 'enter_short'] = 1
-        dataframe.loc[rsi_rebound_short, 'enter_tag'] = 'RSI_Rebound_Short'
+        dataframe.loc[rsi_rebound_short, '_entry_tag_short'] = 'RSI_Rebound_Short'
 
         # 🎯 Signal 7: MACD reversal short - Symmetric MACD_Bearish_Reversal (new)
         # === Short in strong bear market when MACD golden cross occurs ===
@@ -7867,7 +7265,7 @@ Switch reason: {reason}
 
         # Reversal signal short (changed from long to short)
         dataframe.loc[macd_golden_reversal_short, 'enter_short'] = 1
-        dataframe.loc[macd_golden_reversal_short, 'enter_tag'] = 'MACD_Golden_Reversal_Short'
+        dataframe.loc[macd_golden_reversal_short, '_entry_tag_short'] = 'MACD_Golden_Reversal_Short'
 
         # ❌ Signal 8: BB break down short - Deleted
         # Reason: Chasing shorts at oversold position, win rate 40%, total loss -36.797 USDT
@@ -7914,7 +7312,7 @@ Switch reason: {reason}
         )
 
         dataframe.loc[rsi_bearish_divergence_short, 'enter_short'] = 1
-        dataframe.loc[rsi_bearish_divergence_short, 'enter_tag'] = 'RSI_Bearish_Divergence_Short'
+        dataframe.loc[rsi_bearish_divergence_short, '_entry_tag_short'] = 'RSI_Bearish_Divergence_Short'
 
         # 🎯 Signal 10: Volume divergence short (new)
         # === Price rising but volume decreasing - Rising weakness signal ===
@@ -7957,7 +7355,7 @@ Switch reason: {reason}
         )
 
         dataframe.loc[volume_divergence_short, 'enter_short'] = 1
-        dataframe.loc[volume_divergence_short, 'enter_tag'] = 'Volume_Divergence_Short'
+        dataframe.loc[volume_divergence_short, '_entry_tag_short'] = 'Volume_Divergence_Short'
 
 
         
@@ -8015,47 +7413,64 @@ Switch reason: {reason}
             0.05 * ob_liquidity_series
         ).clip(0, 1)
 
-        # Dynamically adjust thresholds based on trading style
-        style = getattr(self.style_manager, 'current_style', 'stable') if hasattr(self, 'style_manager') else 'stable'
-        long_threshold = float(self.entry_confidence_threshold_long)
-        short_threshold = float(self.entry_confidence_threshold_short)
+        # Use causal regime-specific confidence and direction rules.
+        regime = dataframe['market_regime']
+        regime_thresholds = {
+            name: profile['entry_threshold']
+            for name, profile in self.regime_manager.regime_configs.items()
+        }
+        long_threshold = regime.map(regime_thresholds).fillna(0.82).astype(float)
+        short_threshold = long_threshold
 
-        if style == 'aggressive':
-            long_threshold -= 0.07
-            short_threshold -= 0.07
-        elif style == 'sideways':
-            long_threshold += 0.05
-            short_threshold += 0.05
-
-        long_threshold = float(np.clip(long_threshold, 0.4, 0.8))
-        short_threshold = float(np.clip(short_threshold, 0.4, 0.8))
-
+        close = dataframe['close']
+        ema_50 = dataframe['ema_50']
+        ema_200 = dataframe['ema_200']
+        rsi = dataframe['rsi_14']
+        bull = regime.eq('bull_trend')
+        bear = regime.eq('bear_trend')
+        ranging = regime.eq('range')
+        transition = regime.eq('transition')
+        long_regime_allowed = (
+            (bull & (close > ema_50)) |
+            (ranging & (price_position <= 0.20) & (rsi <= 40)) |
+            (transition & (close > ema_50) & (ema_50 > ema_200) & (dataframe['adx'] >= 15))
+        )
+        short_regime_allowed = (
+            (bear & (close < ema_50)) |
+            (ranging & (price_position >= 0.80) & (rsi >= 60)) |
+            (transition & (close < ema_50) & (ema_50 < ema_200) & (dataframe['adx'] >= 15))
+        )
         dataframe['entry_confidence_long'] = entry_confidence_long
         dataframe['entry_confidence_short'] = entry_confidence_short
-
-        long_conf_mask = entry_confidence_long >= long_threshold
-        short_conf_mask = entry_confidence_short >= short_threshold
-
+        long_conf_mask = (entry_confidence_long >= long_threshold) & long_regime_allowed
+        short_conf_mask = (entry_confidence_short >= short_threshold) & short_regime_allowed
         dropped_long = (dataframe['enter_long'] == 1) & (~long_conf_mask)
         dropped_short = (dataframe['enter_short'] == 1) & (~short_conf_mask)
-
-        if dropped_long.any():
-            dataframe.loc[dropped_long, 'enter_long'] = 0
-            dataframe.loc[dropped_long, 'enter_tag'] = ''
-        if dropped_short.any():
-            dataframe.loc[dropped_short, 'enter_short'] = 0
-            dataframe.loc[dropped_short, 'enter_tag'] = ''
-
+        dataframe.loc[dropped_long, 'enter_long'] = 0
+        dataframe.loc[dropped_short, 'enter_short'] = 0
         if (dropped_long.any() or dropped_short.any()) and self.event_log:
             self.event_log.info(
                 "entry_confidence_filter",
                 pair=metadata['pair'],
                 long_filtered=int(dropped_long.sum()),
                 short_filtered=int(dropped_short.sum()),
-                long_threshold=f"{long_threshold:.2f}",
-                short_threshold=f"{short_threshold:.2f}"
+                long_threshold=f"{long_threshold.iloc[-1]:.2f}",
+                short_threshold=f"{short_threshold.iloc[-1]:.2f}"
             )
 
+        # Keep tags separate by side so filtering one direction cannot erase the other.
+        both_sides = (dataframe['enter_long'] == 1) & (dataframe['enter_short'] == 1)
+        long_wins = entry_confidence_long > entry_confidence_short
+        short_wins = entry_confidence_short > entry_confidence_long
+        dataframe.loc[both_sides & ~long_wins, 'enter_long'] = 0
+        dataframe.loc[both_sides & ~short_wins, 'enter_short'] = 0
+        long_selected = dataframe['enter_long'] == 1
+        short_selected = dataframe['enter_short'] == 1
+        dataframe.loc[long_selected, 'enter_tag'] = dataframe.loc[long_selected, '_entry_tag_long'].replace('', 'UNCLASSIFIED_ENTRY')
+        dataframe.loc[short_selected, 'enter_tag'] = dataframe.loc[short_selected, '_entry_tag_short'].replace('', 'UNCLASSIFIED_ENTRY')
+        dataframe.drop(columns=['_entry_tag_long', '_entry_tag_short'], inplace=True)
+        dataframe['enter_long'] = dataframe['enter_long'].fillna(0).astype('int8')
+        dataframe['enter_short'] = dataframe['enter_short'].fillna(0).astype('int8')
         # Count various signal numbers
         total_long_signals = dataframe['enter_long'].sum()
         total_short_signals = dataframe['enter_short'].sum()
@@ -8486,7 +7901,7 @@ Switch reason: {reason}
         default_state = {
             'trend_strength': 0.0,
             'volatility_level': 0.0,
-            'market_state': getattr(self.style_manager, 'current_style', 'stable') if hasattr(self, 'style_manager') else 'unknown',
+            'market_state': getattr(self.regime_manager, 'current_regime', 'transition') if hasattr(self, 'regime_manager') else 'unknown',
             'regime_stability': 0.0
         }
 
@@ -8516,9 +7931,9 @@ Switch reason: {reason}
                 if isinstance(atr_p, (int, float, np.integer, np.floating)):
                     volatility_values.append(float(atr_p))
 
-                if hasattr(self, 'style_manager'):
+                if hasattr(self, 'regime_manager'):
                     try:
-                        vote = self.style_manager.classify_market_regime(dataframe)
+                        vote = self.regime_manager.classify_market_regime(dataframe)
                         regime_votes.append(vote)
                     except Exception:
                         continue
@@ -8605,7 +8020,7 @@ Switch reason: {reason}
             # Volatility-based adjustment
             if metrics['volatility'] > 0.2:
                 # Note：leverage_multiplier is an @property and cannot be assigned a value directly.
-                # The lever range should be adjusted via style_manager.
+                # The lever range should be adjusted via regime_manager.
                 # This section only records the intention to reduce leverage.
                 adjustments.append('should_reduce_leverage')
                 logger.info(f"High volatility detected {metrics['volatility']:.2%}, it is recommended to reduce leverage.")
@@ -10702,26 +10117,6 @@ Switch reason: {reason}
 
         return decay_factor
     
-    def _calculate_profit_protection(self, current_profit: float) -> Optional[float]:
-        """
-        Phased profit protection - Lock in profits, let profits run
-        """
-        if not self.enable_profit_protection:
-            return None  # Explicitly disable profit protection to avoid forming pseudo trailing stops
-
-        if current_profit > 0.15:      # Profit 15%+, lock in 75% profit
-            return -0.0375              # Allow 3.75% drawdown
-        elif current_profit > 0.10:    # Profit 10%+, lock in 60% profit
-            return -0.04                # Allow 4% drawdown
-        elif current_profit > 0.08:    # Profit 8%+, lock in 50% profit
-            return -0.04                # Allow 4% drawdown
-        elif current_profit > 0.05:    # Profit 5%+, break-even+
-            return -0.01                # Allow 1% drawdown to break even
-        elif current_profit > 0.03:    # Profit 3%+, move to break-even
-            return 0.001                # Break-even + fees
-
-        return None                     # No profit protection, use ATR stop loss
-    
     def _calculate_trend_adjustment(self, current_candle: dict, is_short: bool, entry_atr_p: float) -> float:
         """
         Trend strength adjustment - Loosen with trend, tighten against trend
@@ -10816,6 +10211,38 @@ Switch reason: {reason}
 
         return 'UNCERTAIN'  # Uncertain state
 
+    def _get_profit_exit_state(self, trade: Trade) -> dict:
+        """Load compact profit-taking state, preferring Freqtrade's persistent trade data."""
+        trade_key = f"{trade.pair}_{trade.id}"
+        if not hasattr(self, '_profit_exits'):
+            self._profit_exits = {}
+
+        state = None
+        try:
+            state = trade.get_custom_data(key='ultrasmart_profit_exit_state', default=None)
+        except Exception:
+            state = None
+
+        if not isinstance(state, dict):
+            state = self._profit_exits.get(trade_key, {})
+        else:
+            state = dict(state)
+
+        self._profit_exits[trade_key] = state
+        return state
+
+    def _save_profit_exit_state(self, trade: Trade, state: dict) -> None:
+        """Persist small JSON-safe state so fills and bot restarts do not reset TP levels."""
+        trade_key = f"{trade.pair}_{trade.id}"
+        if not hasattr(self, '_profit_exits'):
+            self._profit_exits = {}
+        self._profit_exits[trade_key] = state
+        try:
+            trade.set_custom_data(key='ultrasmart_profit_exit_state', value=state)
+        except Exception as exc:
+            # Keep the in-memory fallback for older Freqtrade versions.
+            logger.warning(f"Could not persist profit exit state for {trade.pair}: {exc}")
+
     def _calculate_smart_trailing_stop(
         self,
         trade: Trade,
@@ -10827,8 +10254,8 @@ Switch reason: {reason}
         🎯 Smart trailing stop calculation based on confidence
 
         Returns:
-            None: Don't trigger trailing stop
-            float: Trailing stop ratio (negative value)
+            None: No new trailing stop update
+            float: Stoploss distance relative to the current rate
         """
         pair = trade.pair
         trade_key = f"{pair}_{trade.id}"
@@ -10902,10 +10329,9 @@ Switch reason: {reason}
                 leverage_factor = 1.0
 
             # 3.6 Check if partial_exit is completed
-            exits_completed = False
-            if hasattr(self, '_profit_exits') and trade_key in self._profit_exits:
-                completed_levels = self._profit_exits[trade_key].get('completed_levels', [])
-                exits_completed = len(completed_levels) >= 3
+            profit_exit_state = self._get_profit_exit_state(trade)
+            completed_levels = profit_exit_state.get('completed_levels', [])
+            exits_completed = len(completed_levels) >= 3
 
             # Tighten factor after partial_exit is completed
             partial_exit_factor = self.trailing_tighten_after_exits if exits_completed else 1.0
@@ -10970,8 +10396,13 @@ Switch reason: {reason}
             peak_profit = self._trailing_stop_state[trade_key]['peak_profit']
             stop_loss_ratio = peak_profit - trailing_distance
 
-            # === 6. Check if stop loss is triggered ===
+            # Return a stoploss distance relative to the current rate.  The
+            # target above is relative to the trade's open rate, so convert it
+            # with Freqtrade's helper (which also accounts for leverage).
             if current_profit <= stop_loss_ratio:
+                # The stop should already have been placed while price was
+                # above the target.  Returning an open-relative target after
+                # it has been crossed would be invalid and cannot force an exit.
                 drawdown = peak_profit - current_profit
                 self._log_trailing_stop_event(
                     "triggered", pair,
@@ -10980,9 +10411,14 @@ Switch reason: {reason}
                     drawdown=drawdown,
                     distance=trailing_distance
                 )
-                return -abs(stop_loss_ratio)  # Return negative stop loss value
+                return None
 
-            return None  # Not triggered
+            return stoploss_from_open(
+                stop_loss_ratio,
+                current_profit,
+                is_short=trade.is_short,
+                leverage=trade.leverage,
+            )
 
         except Exception as e:
             logger.error(f"Smart trailing stop calculation failed {pair}: {e}")
@@ -11038,449 +10474,129 @@ Switch reason: {reason}
         """
         🎯 Smart trailing stop system
 
-        Core logic:
-        - Only enabled when in profit (consistent with NoStoploss philosophy)
-        - Based on three-level entry confidence classification (low/medium/high)
-        - Multi-factor dynamic distance calculation (coin+ATR+trend+leverage+confidence+partial_exit)
-        - Collaborates with profit_protection to protect profits
+        Apply the strategy's bounded account-risk stop while losing, then trail
+        profits after the configured activation threshold.
         """
         try:
-            # === 1. Feature switch check ===
-            if not self.enable_trailing_stop:
-                return None
+            dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            dataframe = self._closed_candles_as_of(dataframe, current_time)
+            current_atr = 0.02
+            if not dataframe.empty:
+                current_atr = float(dataframe.iloc[-1].get('atr_p', current_atr))
 
-            # === 2. Only enabled when in profit ===
-            if self.trailing_only_in_profit and current_profit <= 0:
-                # If currently at a loss, clear tracking state (to prevent trailing stop from triggering when profit turns to loss)
+            entry_confidence = self._get_entry_confidence(trade)
+            quality_grade = self.calculate_signal_quality_grade(
+                entry_confidence * 10.0,
+                trade.enter_tag,
+            )
+            dynamic_risk = self.calculate_dynamic_stoploss(
+                signal_quality_grade=quality_grade,
+                current_atr=current_atr,
+                pair=pair,
+                dataframe=dataframe if not dataframe.empty else None,
+            )
+            # Freqtrade's futures stoploss helper interprets this as trade risk, including leverage.
+            risk_target = -max(0.01, float(dynamic_risk))
+            risk_stop = None
+            if current_profit > risk_target:
+                risk_stop = stoploss_from_open(
+                    risk_target,
+                    current_profit,
+                    is_short=trade.is_short,
+                    leverage=trade.leverage,
+                )
+
+            if current_profit <= 0:
                 trade_key = f"{pair}_{trade.id}"
                 if hasattr(self, '_trailing_stop_state') and trade_key in self._trailing_stop_state:
                     del self._trailing_stop_state[trade_key]
                     self._log_trailing_stop_event("deactivated", pair,
                                                   reason="profit_negative",
                                                   current_profit=f"{current_profit:.2%}")
-                return None
 
-            # === 3. Get dataframe ===
-            dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
-            if dataframe.empty:
-                return None
+            trailing_stop = None
+            if self.enable_trailing_stop and not dataframe.empty and current_profit > 0:
+                trailing_stop = self._calculate_smart_trailing_stop(
+                    trade, current_profit, entry_confidence, dataframe
+                )
 
-            # === 4. Get entry confidence ===
-            entry_confidence = self._get_entry_confidence(trade)
+            # === 6. Coordinate with persistent profit protection ===
+            profit_exit_state = self._get_profit_exit_state(trade)
+            completed_levels = profit_exit_state.get('completed_levels', [])
+            if self.enable_profit_protection and len(completed_levels) >= 3:
+                peak_profit = float(profit_exit_state.get('peak_profit', current_profit))
+                if current_profit > peak_profit:
+                    peak_profit = current_profit
+                    profit_exit_state['peak_profit'] = peak_profit
+                    self._save_profit_exit_state(trade, profit_exit_state)
 
-            # === 5. Calculate smart trailing stop ===
-            trailing_stop = self._calculate_smart_trailing_stop(
-                trade, current_profit, entry_confidence, dataframe
-            )
+                protection_target = peak_profit * self.profit_drawdown_threshold
+                if current_profit > protection_target:
+                    protection_stop = stoploss_from_open(
+                        protection_target,
+                        current_profit,
+                        is_short=trade.is_short,
+                        leverage=trade.leverage,
+                    )
+                    if trailing_stop is None:
+                        trailing_stop = protection_stop
+                    elif self.trailing_mode == "cooperative":
+                        trailing_stop = max(trailing_stop, protection_stop)
+                    else:
+                        trailing_stop = min(trailing_stop, protection_stop)
 
-            # === 6. Coordinate with profit_protection ===
-            if self.enable_profit_protection and trailing_stop is not None:
-                trade_key = f"{pair}_{trade.id}"
-
-                # Check if profit_protection is triggered
-                if hasattr(self, '_profit_protection') and trade_key in self._profit_protection:
-                    # Check if all 3 profit-taking batches are completed
-                    if hasattr(self, '_profit_exits') and trade_key in self._profit_exits:
-                        completed_levels = self._profit_exits[trade_key].get('completed_levels', [])
-                        if len(completed_levels) >= 3:
-                            # Calculate profit_protection stop loss
-                            peak_profit = self._profit_protection[trade_key]['peak_profit']
-                            drawdown_threshold = peak_profit * self.profit_drawdown_threshold
-
-                            if current_profit < drawdown_threshold:
-                                # profit_protection triggered
-                                exited_ratios = self._profit_exits[trade_key].get('exited_ratios', [])
-                                remaining_ratio = 1.0 - sum(exited_ratios)
-                                profit_protection_stop = -(1.0 - remaining_ratio)  # Calculate stop loss ratio
-
-                                # Select based on mode
-                                if self.trailing_mode == "cooperative":
-                                    # Take the more lenient one (better for user)
-                                    return max(trailing_stop, profit_protection_stop) if profit_protection_stop is not None else trailing_stop
-                                else:  # aggressive
-                                    # Take the stricter one
-                                    return min(trailing_stop, profit_protection_stop) if profit_protection_stop is not None else trailing_stop
-
-            return trailing_stop
+            # Smaller current-rate distance is the tighter of these stops.
+            if risk_stop is None:
+                return trailing_stop
+            if trailing_stop is None:
+                return risk_stop
+            return min(risk_stop, trailing_stop)
 
         except Exception as e:
             logger.error(f"Smart trailing stop error {pair}: {e}")
             return None
     
-    def _calculate_reversal_signal_stoploss(self, enter_tag: str, signal_quality_grade: str, 
-                                          current_leverage: int, current_atr: float, 
-                                          hours_held: float, current_profit: float,
-                                          current_candle: pd.Series, pair: str,
-                                          dataframe: DataFrame = None) -> Optional[float]:
-        """
-        🔄 Reversal signal dedicated stop loss optimization strategy
-        Based on ChatGPT suggested reversal signal risk management principles
-        """
-        try:
-            # === 1. Reversal signal basic risk parameters ===
-            # Reversal signals have higher risk and require tighter stop loss
-            base_risk_multiplier = {
-                'high_confidence': 0.7,      # Even high quality signals should be tighter than normal signals
-                'medium_confidence': 0.5,    # Medium quality significantly tightened
-                'low_confidence': 0.3,       # Low quality extremely conservative
-                'very_low_confidence': 0.2   # Very low quality almost doesn't tolerate risk
-            }
-
-            # === 2. Time decay acceleration mechanism ===
-            # Reversal signals should have quick stop loss if ineffective in short term
-            if hours_held <= 1:
-                time_factor = 1.0          # First hour normal
-            elif hours_held <= 3:
-                time_factor = 0.8          # 1-3 hours tighten 20%
-            elif hours_held <= 6:
-                time_factor = 0.6          # 3-6 hours tighten 40%
-            else:
-                time_factor = 0.4          # After 6 hours tighten 60%
-
-            # === 3. Signal type specific processing ===
-            signal_specific_factor = 1.0
-
-            if 'MACD_Bearish_Reversal' in enter_tag:
-                # MACD reversal signal: Need to confirm trend reversal
-                macd = current_candle.get('macd', 0)
-                macd_signal = current_candle.get('macd_signal', 0)
-
-                if macd > macd_signal:
-                    signal_specific_factor = 0.8  # MACD golden cross confirmed, slightly loosen
-                else:
-                    signal_specific_factor = 1.2  # MACD not confirmed, tighten stop loss
-
-            elif 'BB_Fake_Rejection_Breakout' in enter_tag:
-                # Bollinger band fake rejection true breakout: Need volume confirmation
-                volume_ratio = current_candle.get('volume_ratio', 1.0)
-                bb_upper = current_candle.get('bb_upperband', 0)
-                close = current_candle.get('close', 0)
-
-                if volume_ratio > 1.5 and close > bb_upper:
-                    signal_specific_factor = 0.9  # Volume confirmed and price breakout, slightly loosen
-                else:
-                    signal_specific_factor = 1.3  # Lack of confirmation, strict stop loss
-
-            # === 4. Profit/loss status adjustment ===
-            profit_factor = 1.0
-            if current_profit > 0.02:       # Profit over 2%
-                profit_factor = 1.2         # Can slightly loosen stop loss
-            elif current_profit > 0:       # Small profit
-                profit_factor = 1.0         # Maintain normal stop loss
-            elif current_profit > -0.01:   # Small loss
-                profit_factor = 0.9         # Slightly tighten
-            else:                          # Larger loss
-                profit_factor = 0.7         # Significantly tighten, quick stop loss
-
-            # === 5. Calculate final reversal stop loss ===
-            base_stoploss = self.calculate_dynamic_stoploss(
-                signal_quality_grade, current_leverage, current_atr, pair, dataframe
-            )
-
-            # Apply all reversal-specific adjustment factors
-            reversal_multiplier = (
-                base_risk_multiplier[signal_quality_grade] *
-                time_factor *
-                signal_specific_factor *
-                profit_factor
-            )
-
-            reversal_stoploss_value = base_stoploss * reversal_multiplier
-
-            # === 6. High volatility environment additional adjustment ===
-            volatility_state = current_candle.get('volatility_state', 50)
-            if volatility_state >= 75:  # In high volatility environment, reversal signals are more conservative
-                volatility_protection = 0.8 if volatility_state >= 90 else 0.9
-                reversal_stoploss_value *= volatility_protection
-
-            # === 7. Safety boundary check ===
-            # Reversal signal minimum stop loss cannot be below 0.5%, maximum not exceeding 4%
-            reversal_stoploss_value = max(0.005, min(0.04, reversal_stoploss_value))
-
-            final_stoploss = -reversal_stoploss_value  # Long signal, negative stop loss value
-
-            # === 7. Detailed log recording ===
-            self._log_message(
-                f"Reversal stop loss {pair}: {enter_tag}({signal_quality_grade}) "
-                f"Base={base_stoploss:.3f} Time factor={time_factor:.2f} "
-                f"Signal factor={signal_specific_factor:.2f} P&L factor={profit_factor:.2f} "
-                f"Final={final_stoploss:.3f}",
-                importance="verbose"
-            )
-
-            return final_stoploss
-
-        except Exception as e:
-            logger.error(f"Reversal signal stop loss calculation error {pair}: {e}")
-            # Emergency stop loss for reversal signals uses more conservative 2%
-            return -0.02
-    
-    def _apply_high_volatility_adjustments(self, base_stoploss: float, current_candle: pd.Series,
-                                         signal_quality_grade: str, hours_held: float,
-                                         current_leverage: int, pair: str) -> float:
-        """
-        🌪️ High volatility environment dynamic adjustment mechanism
-        Automatically adjust stop loss strategy under extreme market conditions to protect funds
-        """
-        try:
-            # === 1. Get volatility indicators ===
-            volatility_state = current_candle.get('volatility_state', 50)
-            current_atr = current_candle.get('atr_p', 0.02)
-            bb_squeeze = current_candle.get('bb_squeeze', 0)
-
-            # === 2. High volatility environment identification ===
-            high_volatility_threshold = 75  # Volatility state over 75% considered high volatility
-            extreme_volatility_threshold = 90  # Over 90% considered extreme volatility
-
-            # ATR anomaly detection: Current ATR exceeds 1.5x of 20-day average
-            recent_atr_mean = current_candle.get('atr_p', 0.02)  # Simplified processing
-            atr_spike = current_atr > (recent_atr_mean * 1.5)
-
-            # === 3. Volatility environment tiered adjustment ===
-            volatility_adjustment_factor = 1.0
-            adjustment_reason = "Normal volatility"
-
-            if volatility_state >= extreme_volatility_threshold or atr_spike:
-                # Extreme volatility: Significantly tighten stop loss
-                adjustment_reason = "Extreme volatility"
-                if signal_quality_grade == 'high_confidence':
-                    volatility_adjustment_factor = 0.6   # High quality signal tighten 40%
-                elif signal_quality_grade == 'medium_confidence':
-                    volatility_adjustment_factor = 0.4   # Medium quality signal tighten 60%
-                else:
-                    volatility_adjustment_factor = 0.3   # Low quality signal tighten 70%
-
-            elif volatility_state >= high_volatility_threshold:
-                # High volatility: Moderately tighten stop loss
-                adjustment_reason = "High volatility"
-                if signal_quality_grade == 'high_confidence':
-                    volatility_adjustment_factor = 0.8   # High quality signal tighten 20%
-                elif signal_quality_grade == 'medium_confidence':
-                    volatility_adjustment_factor = 0.7   # Medium quality signal tighten 30%
-                else:
-                    volatility_adjustment_factor = 0.6   # Low quality signal tighten 40%
-            
-            # === 4. Bollinger band squeeze special processing ===
-            if bb_squeeze > 0.8:  # Severe Bollinger band squeeze
-                # Squeeze is often followed by intense volatility, preventive tightening
-                volatility_adjustment_factor *= 0.8
-                adjustment_reason += "+Bollinger squeeze"
-
-            # === 5. Leverage risk叠加 adjustment ===
-            if current_leverage >= 15 and volatility_state >= high_volatility_threshold:
-                # High leverage + high volatility: Additional risk protection
-                volatility_adjustment_factor *= 0.9
-                adjustment_reason += "+High leverage risk"
-
-            # === 6. Time dimension adjustment ===
-            if hours_held > 12 and volatility_state >= high_volatility_threshold:
-                # Additional protection for long positions in high volatility environment
-                volatility_adjustment_factor *= 0.9
-                adjustment_reason += "+Long position"
-
-            # === 7. Calculate final adjusted stop loss ===
-            adjusted_stoploss = base_stoploss * volatility_adjustment_factor
-
-            # === 8. Boundary check ===
-            # In high volatility environment, minimum stop loss cannot be below 1%
-            min_volatility_stoploss = 0.01 if volatility_state >= high_volatility_threshold else 0.005
-            adjusted_stoploss = max(min_volatility_stoploss, min(0.08, adjusted_stoploss))
-
-            # === 9. Log recording ===
-            if adjusted_stoploss != base_stoploss:
-                self._log_message(
-                    f"High volatility adjustment {pair}: {adjustment_reason} "
-                    f"Volatility state={volatility_state:.0f}% ATR={current_atr:.4f} "
-                    f"Adjustment factor={volatility_adjustment_factor:.2f} "
-                    f"Base={base_stoploss:.3f}→Adjusted={adjusted_stoploss:.3f}",
-                    importance="verbose"
-                )
-
-            return adjusted_stoploss
-
-        except Exception as e:
-            logger.error(f"High volatility adjustment calculation error {pair}: {e}")
-            # When error occurs, return more conservative stop loss
-            return min(base_stoploss, 0.03)
-    
-    def _check_24h_time_stoploss(self, trade: Trade, current_time: datetime, hours_held: float,
-                               current_profit: float, signal_quality_grade: str,
-                               enter_tag: str, pair: str) -> Optional[float]:
-        """
-        ⏰ 24-hour time stop loss monitoring system
-        Ensure positions don't get stuck indefinitely, trigger forced exit based on time and profit/loss situation
-        """
-        try:
-            # === 1. Time threshold definition ===
-            # Maximum holding time for different signal qualities
+    def _max_holding_hours(self, signal_quality_grade: str, enter_tag: str) -> int:
+        """Return the configured holding limit for this signal's quality and type."""
+        max_hold_hours = {
+            'high_confidence': 36,
+            'medium_confidence': 24,
+            'low_confidence': 12,
+            'very_low_confidence': 6,
+        }
+        if 'Reversal' in (enter_tag or ''):
             max_hold_hours = {
-                'high_confidence': 36,      # High quality signal allows 36 hours holding
-                'medium_confidence': 24,    # Medium quality signal 24 hours
-                'low_confidence': 12,       # Low quality signal 12 hours
-                'very_low_confidence': 6    # Very low quality signal 6 hours
+                'high_confidence': 24,
+                'medium_confidence': 12,
+                'low_confidence': 6,
+                'very_low_confidence': 3,
             }
+        return max_hold_hours.get(signal_quality_grade, 24)
 
-            # Reversal signals have stricter time limits
-            if 'Reversal' in enter_tag:
-                max_hold_hours = {
-                    'high_confidence': 24,      # Reversal high quality 24 hours
-                    'medium_confidence': 12,    # Reversal medium quality 12 hours
-                    'low_confidence': 6,        # Reversal low quality 6 hours
-                    'very_low_confidence': 3    # Reversal very low quality 3 hours
-                }
-
-            signal_max_hours = max_hold_hours.get(signal_quality_grade, 24)
-
-            # === 2. Time stage check ===
-            # Processing logic for different time periods
-
-            # 2.1 Early stage (first 25% time): Only trigger time stop loss for extreme loss
-            early_stage_hours = signal_max_hours * 0.25
-            if hours_held <= early_stage_hours:
-                if current_profit < -0.05:  # Loss exceeds 5%, immediate stop loss
-                    logger.warning(f"Early time stop loss {pair}: Holding {hours_held:.1f}h, Loss {current_profit:.2%}")
-                    return -0.02  # Immediate 2% stop loss
-                return None  # Otherwise don't intervene
-
-            # 2.2 Mid-stage (25%-75% time): Medium loss starts intervention
-            mid_stage_hours = signal_max_hours * 0.75
-            if hours_held <= mid_stage_hours:
-                if current_profit < -0.02:  # Loss exceeds 2% trigger
-                    # Adjust stop loss tightness based on loss degree
-                    if current_profit < -0.04:    # Loss over 4%, emergency stop loss
-                        time_stoploss = -0.015
-                    else:                        # Loss 2-4%, moderate tightening
-                        time_stoploss = -0.025
-
-                    logger.warning(f"Mid time stop loss {pair}: Holding {hours_held:.1f}h, Loss {current_profit:.2%}, Stop loss {time_stoploss:.3f}")
-                    return time_stoploss
-                return None
-
-            # === 3. Approaching maximum holding time (75%-100%): Forced cleanup ===
-            if hours_held >= signal_max_hours * 0.75:
-
-                # 3.1 Profit handling: Lower stop loss to let profits run
-                if current_profit > 0.01:  # Profit over 1%
-                    if current_profit > 0.05:    # Large profit, can tolerate some pullback
-                        time_stoploss = -0.02
-                    else:                       # Small profit, protect partial profit
-                        time_stoploss = -0.015
-
-                    self._log_message(
-                        f"Profit time protection {pair}: Holding {hours_held:.1f}h, Profit {current_profit:.2%}, Protection stop loss {time_stoploss:.3f}",
-                        importance="summary"
-                    )
-                    return time_stoploss
-
-                # 3.2 Small loss: Progressive tightening
-                elif current_profit > -0.02:
-                    time_stoploss = -0.01   # Small loss 1% stop loss
-                    logger.warning(f"Late small loss stop loss {pair}: Holding {hours_held:.1f}h, Loss {current_profit:.2%}")
-                    return time_stoploss
-
-                # 3.3 Large loss: Immediate stop loss
-                else:
-                    time_stoploss = -0.005  # Large loss 0.5% quick stop loss
-                    logger.warning(f"Late large loss emergency stop loss {pair}: Holding {hours_held:.1f}h, Loss {current_profit:.2%}")
-                    return time_stoploss
-
-            # === 4. Timeout forced exit ===
-            if hours_held >= signal_max_hours:
-                # Regardless of profit/loss, must exit when timeout
-                if current_profit > 0:
-                    time_stoploss = -0.005  # Give some space when profitable
-                    logger.warning(f"Timeout profit exit {pair}: Holding {hours_held:.1f}h, Profit {current_profit:.2%}")
-                else:
-                    time_stoploss = 0.001   # Immediate market exit when loss
-                    logger.warning(f"Timeout loss forced exit {pair}: Holding {hours_held:.1f}h, Loss {current_profit:.2%}")
-
-                return time_stoploss
-
-            # No time stop loss conditions triggered
-            return None
-
-        except Exception as e:
-            logger.error(f"24-hour time stop loss calculation error {pair}: {e}")
-            # When error occurs, check if over 24 hours, forced exit
-            if hours_held >= 24:
-                return -0.01
-            return None
-    
     def _check_emergency_circuit_breaker(self, current_profit: float, hours_held: float,
-                                       current_candle: pd.Series, trade: Trade,
-                                       pair: str) -> Optional[float]:
-        """
-        🚨 Emergency circuit breaker
-        Immediately force stop loss in extreme situations, protect account from catastrophic loss
-        """
+                                       current_candle: pd.Series, pair: str) -> bool:
+        """Last-resort trade-loss guard; normal exits should be handled by the stoploss."""
         try:
-            # === 1. Extreme loss circuit breaker ===
-            # Immediately trigger circuit breaker if single trade loss exceeds 10%
-            if current_profit <= -0.10:
-                logger.critical(f"🚨Extreme loss circuit breaker {pair}: Loss {current_profit:.2%}, Immediate stop loss!")
-                return 0.001  # Immediate market stop loss
-
-            # === 2. Rapid loss circuit breaker ===
-            # Large loss in short time (loss over 5% in 1 hour)
-            if hours_held <= 1 and current_profit <= -0.05:
-                logger.critical(f"🚨Rapid loss circuit breaker {pair}: Loss {current_profit:.2%} in {hours_held:.1f} hours, Immediate stop loss!")
-                return 0.001
-
-            # === 3. Extreme volatility circuit breaker ===
-            volatility_state = current_candle.get('volatility_state', 50)
-            current_atr = current_candle.get('atr_p', 0.02)
-
-            # Volatility over 95% and position loss over 3%
-            if volatility_state >= 95 and current_profit <= -0.03:
-                logger.critical(f"🚨Extreme volatility circuit breaker {pair}: Volatility {volatility_state:.0f}% Loss {current_profit:.2%}, Immediate stop loss!")
-                return 0.001
-
-            # ATR abnormal surge (current ATR exceeds 5%) and position loss
-            if current_atr >= 0.05 and current_profit <= -0.02:
-                logger.critical(f"🚨ATR abnormal circuit breaker {pair}: ATR={current_atr:.2%} Loss {current_profit:.2%}, Immediate stop loss!")
-                return 0.001
-
-            # === 4. Continuous stop loss circuit breaker ===
-            # Check if there are continuous multiple stop loss records (need to judge from trade history)
-            # Simplified processing here: if loss exceeds 8% and holding over 30 minutes, consider possible continuous failure
-            if current_profit <= -0.08 and hours_held >= 0.5:
-                logger.critical(f"🚨Large loss circuit breaker {pair}: Holding {hours_held:.1f}h Loss {current_profit:.2%}, Emergency stop loss!")
-                return 0.002  # 0.2% quick stop loss
-
-            # === 5. Market crash circuit breaker ===
-            # Check if multiple technical indicators deteriorate simultaneously
-            rsi = current_candle.get('rsi_14', 50)
-            macd = current_candle.get('macd', 0)
-            bb_position = current_candle.get('bb_position', 0.5)
-
-            # Extreme oversold + MACD deep negative + price breaks below Bollinger lower band + position loss
-            market_crash_conditions = (
-                rsi <= 15 and           # Extreme oversold
-                macd <= -0.02 and       # MACD deep negative
-                bb_position <= 0.1 and # Price far below Bollinger lower band
-                current_profit <= -0.04 # Loss over 4%
-            )
-
-            if market_crash_conditions:
-                logger.critical(f"🚨Market crash circuit breaker {pair}: RSI={rsi:.1f} MACD={macd:.4f} Loss {current_profit:.2%}, Emergency risk protection!")
-                return 0.001
-
-            # === 6. Long-term trapped circuit breaker ===
-            # Position held over 48 hours and still significant loss
-            if hours_held >= 48 and current_profit <= -0.03:
-                logger.critical(f"🚨Long-term trapped circuit breaker {pair}: Holding {hours_held:.1f}h Loss {current_profit:.2%}, Forced cleanup!")
-                return 0.001
-
-            # No circuit breaker conditions triggered
-            return None
-
-        except Exception as e:
-            logger.error(f"Emergency circuit breaker check error {pair}: {e}")
-            # If circuit breaker system itself has error and loss is severe, conservative stop loss
             if current_profit <= -0.08:
-                return 0.005
-            return None
-    
+                logger.critical(f"Emergency loss limit {pair}: {current_profit:.2%}")
+                return True
+            if hours_held <= 1.0 and current_profit <= -0.06:
+                logger.critical(f"Rapid-loss limit {pair}: {current_profit:.2%} in {hours_held:.1f}h")
+                return True
+
+            atr_value = pd.to_numeric(current_candle.get('atr_p', 0.02), errors='coerce')
+            atr_p = float(atr_value) if pd.notna(atr_value) else 0.02
+            if atr_p >= 0.06 and current_profit <= -0.05:
+                logger.critical(f"High-volatility loss limit {pair}: ATR={atr_p:.2%}, P&L={current_profit:.2%}")
+                return True
+            if hours_held >= 48 and current_profit <= -0.06:
+                logger.critical(f"Long-held loss limit {pair}: {current_profit:.2%} after {hours_held:.1f}h")
+                return True
+            return False
+        except Exception as exc:
+            logger.error(f"Emergency circuit breaker check error {pair}: {exc}")
+            return current_profit <= -0.08
+
     def _calculate_signal_quality_score(self, dataframe: DataFrame, signal_mask: pd.Series, signal_type: str) -> pd.Series:
         """
         🎯 Smart signal quality scoring system (1-10 points)
@@ -11677,239 +10793,6 @@ Switch reason: {reason}
         
         return scores
     
-    def _enhanced_market_regime_detection(self, dataframe: DataFrame) -> Dict[str, Any]:
-        """
-        🌍 Enhanced market regime detection system
-        Provides precise market environment analysis for signal generation and risk management
-        """
-        try:
-            if dataframe.empty or len(dataframe) < 50:
-                return {'regime': 'UNKNOWN', 'confidence': 0.0, 'characteristics': {}}
-            
-            current_data = dataframe.iloc[-1]
-            recent_data = dataframe.tail(30)
-            
-            # === 1. Trend state analysis ===
-            adx = current_data.get('adx', 25)
-            ema_8 = current_data.get('ema_8', 0)
-            ema_21 = current_data.get('ema_21', 0)
-            ema_50 = current_data.get('ema_50', 0)
-            
-            # Trend strength and direction
-            if adx > 35:
-                trend_strength = 'STRONG'
-            elif adx > 25:
-                trend_strength = 'MODERATE' 
-            elif adx > 15:
-                trend_strength = 'WEAK'
-            else:
-                trend_strength = 'SIDEWAYS'
-            
-            # Trend direction
-            if ema_8 > ema_21 > ema_50:
-                trend_direction = 'UPTREND'
-            elif ema_8 < ema_21 < ema_50:
-                trend_direction = 'DOWNTREND'
-            else:
-                trend_direction = 'SIDEWAYS'
-            
-            # === 2. Volatility analysis ===
-            atr_p = current_data.get('atr_p', 0.02)
-            atr_percentile = dataframe['atr_p'].rolling(50).rank(pct=True).iloc[-1]
-            
-            if atr_percentile > 0.8:
-                volatility_regime = 'HIGH'
-            elif atr_percentile > 0.6:
-                volatility_regime = 'ELEVATED'
-            elif atr_percentile > 0.3:
-                volatility_regime = 'NORMAL'
-            else:
-                volatility_regime = 'LOW'
-            
-            # === 3. Volume analysis ===
-            volume_ratio = current_data.get('volume_ratio', 1.0)
-            avg_volume_ratio = recent_data['volume_ratio'].mean()
-            
-            if avg_volume_ratio > 1.3:
-                volume_regime = 'HIGH_ACTIVITY'
-            elif avg_volume_ratio > 1.1:
-                volume_regime = 'ACTIVE'
-            elif avg_volume_ratio > 0.8:
-                volume_regime = 'NORMAL'
-            else:
-                volume_regime = 'LOW'
-            
-            # === 4. Price position analysis ===
-            high_20 = dataframe['high'].rolling(20).max().iloc[-1]
-            low_20 = dataframe['low'].rolling(20).min().iloc[-1]
-            current_price = current_data.get('close', 0)
-            price_position = (current_price - low_20) / (high_20 - low_20) if high_20 > low_20 else 0.5
-            
-            if price_position > 0.8:
-                position_regime = 'NEAR_HIGH'
-            elif price_position > 0.6:
-                position_regime = 'UPPER_RANGE'
-            elif price_position > 0.4:
-                position_regime = 'MIDDLE_RANGE'
-            elif price_position > 0.2:
-                position_regime = 'LOWER_RANGE'
-            else:
-                position_regime = 'NEAR_LOW'
-            
-            # === 5. Comprehensive market regime judgment ===
-            regime_score = 0
-            confidence_factors = []
-            
-            # Strong trend market
-            if trend_strength in ['STRONG', 'MODERATE'] and trend_direction != 'SIDEWAYS':
-                if volatility_regime in ['NORMAL', 'ELEVATED']:
-                    regime = f"TRENDING_{trend_direction}"
-                    regime_score += 3
-                    confidence_factors.append("strong_trend")
-                else:
-                    regime = f"VOLATILE_{trend_direction}"
-                    regime_score += 2
-                    confidence_factors.append("volatile_trend")
-            
-            # Sideways market
-            elif trend_strength in ['WEAK', 'SIDEWAYS']:
-                if volatility_regime in ['HIGH', 'ELEVATED']:
-                    regime = "CHOPPY_SIDEWAYS"
-                    regime_score += 1
-                    confidence_factors.append("high_vol_sideways")
-                else:
-                    regime = "QUIET_SIDEWAYS"
-                    regime_score += 2
-                    confidence_factors.append("low_vol_sideways")
-            
-            # Uncertain state
-            else:
-                regime = "TRANSITIONAL"
-                regime_score += 1
-                confidence_factors.append("uncertain")
-            
-            # === 6. Special market conditions detection ===
-            special_conditions = []
-            
-            # Extreme volatility
-            if atr_p > 0.06:
-                special_conditions.append("EXTREME_VOLATILITY")
-                regime_score -= 1
-            
-            # Volume anomalies
-            if volume_ratio > 2.0:
-                special_conditions.append("VOLUME_SPIKE")
-                regime_score += 1
-            elif volume_ratio < 0.5:
-                special_conditions.append("VOLUME_DRYING")
-                regime_score -= 1
-            
-            # Extreme position
-            if position_regime in ['NEAR_HIGH', 'NEAR_LOW']:
-                special_conditions.append(f"EXTREME_POSITION_{position_regime}")
-            
-            # === 7. Confidence calculation ===
-            base_confidence = min(0.9, regime_score / 5.0)
-            
-            # Data quality adjustment
-            data_quality = min(1.0, len(dataframe) / 100)
-            final_confidence = base_confidence * data_quality
-            
-            return {
-                'regime': regime,
-                'confidence': max(0.1, final_confidence),
-                'characteristics': {
-                    'trend_strength': trend_strength,
-                    'trend_direction': trend_direction,
-                    'volatility_regime': volatility_regime,
-                    'volume_regime': volume_regime,
-                    'position_regime': position_regime,
-                    'special_conditions': special_conditions,
-                    'adx': adx,
-                    'atr_percentile': atr_percentile,
-                    'price_position': price_position,
-                    'volume_ratio': volume_ratio
-                },
-                'signals_advice': self._get_regime_trading_advice(regime, volatility_regime, position_regime),
-                'confidence_factors': confidence_factors
-            }
-            
-        except Exception as e:
-            logger.error(f"Market regime detection failed: {e}")
-            return {
-                'regime': 'ERROR',
-                'confidence': 0.0,
-                'characteristics': {},
-                'signals_advice': {'recommended_signals': [], 'avoid_signals': []},
-                'confidence_factors': []
-            }
-
-    def _get_regime_trading_advice(self, regime: str, volatility_regime: str, position_regime: str) -> Dict[str, list]:
-        """
-        Provide trading advice based on market regime (avoidance logic disabled, all signals allowed)
-        """
-        advice = {
-            'recommended_signals': [],
-            'avoid_signals': [],  # 🚀 Always empty, all signals are allowed
-            'risk_adjustment': 1.0,
-            'position_size_multiplier': 1.0
-        }
-
-        # Provide recommended signals based on different market regimes (but no longer avoid any signals)
-        if 'TRENDING_UPTREND' in regime:
-            advice['recommended_signals'] = ['RSI_Trend_Confirmation', 'EMA_Golden_Cross']
-            advice['position_size_multiplier'] = 1.2
-
-        elif 'TRENDING_DOWNTREND' in regime:
-            advice['recommended_signals'] = ['RSI_Overbought_Fall', 'MACD_Bearish', 'EMA_Death_Cross']
-            advice['position_size_multiplier'] = 1.2
-
-        elif 'SIDEWAYS' in regime:
-            if volatility_regime == 'LOW':
-                advice['recommended_signals'] = ['RSI_Trend_Confirmation', 'RSI_Overbought_Fall', 'BB_Fake_Rejection_Breakout']  # Removed BB_Breakthrough_Follow
-            else:
-                advice['recommended_signals'] = ['BB_Lower_Bounce', 'BB_Fake_Rejection_Breakout']  # Use reversal signals instead
-            advice['position_size_multiplier'] = 0.8
-
-        elif 'VOLATILE' in regime:
-            advice['recommended_signals'] = ['BB_Lower_Bounce', 'BB_Upper_Rejection']  # Bollinger bands perform best in volatile market
-            advice['risk_adjustment'] = 1.5
-            advice['position_size_multiplier'] = 0.6
-
-        # Position adjustment (no longer avoid signals, only adjust position size)
-        if position_regime in ['NEAR_HIGH']:
-            advice['position_size_multiplier'] *= 0.8
-        elif position_regime in ['NEAR_LOW']:
-            advice['position_size_multiplier'] *= 0.8
-
-        return advice
-
-    # === 🎯 Smart leverage management helper functions ===
-
-    def _calculate_signal_quality_leverage_bonus(self, entry_tag: str, current_data: dict,
-                                               regime: str, signals_advice: dict) -> float:
-        """
-        Calculate leverage bonus multiplier based on signal quality
-        High quality signals allow higher leverage
-        """
-        if not entry_tag:
-            return 1.0
-
-        # Get signal quality score (if available)
-        signal_quality = current_data.get('signal_quality', 5.0)
-
-        # Base quality bonus: 5-10 points mapped to 0.8-1.5x
-        quality_bonus = 0.8 + (signal_quality - 5.0) / 5.0 * 0.7
-        quality_bonus = max(0.8, min(1.5, quality_bonus))
-
-        # Market regime bonus: Additional bonus for recommended signals (avoidance penalty disabled)
-        regime_bonus = 1.0
-        if entry_tag in signals_advice.get('recommended_signals', []):
-            regime_bonus = 1.2  # Recommended signal +20% leverage
-        # 🚀 Avoidance logic disabled - No longer penalize any signals
-
-        return quality_bonus * regime_bonus
-
     def adjust_signal_by_mtf_consensus(self, base_quality: float, mtf_data: dict, signal_direction: str) -> float:
         """
         🎯 Adjust signal quality score based on MTF trend consistency (Core function)
@@ -12006,67 +10889,6 @@ Switch reason: {reason}
         # Final limit: 0.5 - 15.0 (Allow exceeding 10 to reward high consistency signals)
         return max(0.5, min(15.0, adjusted_quality))
     
-    def _get_regime_leverage_multiplier(self, regime: str, confidence: float) -> float:
-        """
-        Calculate leverage multiplier based on market regime
-        """
-        base_multiplier = 1.0
-
-        # Multiplier based on market regime
-        if 'TRENDING' in regime:
-            if 'UPTREND' in regime or 'DOWNTREND' in regime:
-                base_multiplier = 1.3  # Trend market +30% leverage
-            else:
-                base_multiplier = 1.1  # General trend +10% leverage
-
-        elif 'SIDEWAYS' in regime:
-            if 'QUIET' in regime:
-                base_multiplier = 1.1  # Quiet sideways +10% leverage
-            else:
-                base_multiplier = 0.8  # Chaotic sideways -20% leverage
-
-        elif 'VOLATILE' in regime:
-            base_multiplier = 0.7  # High volatility -30% leverage
-
-        elif 'TRANSITIONAL' in regime:
-            base_multiplier = 0.9  # Transition period -10% leverage
-
-        # Confidence adjustment: Increase multiplier when high confidence
-        confidence_multiplier = 0.8 + confidence * 0.4  # 0.8-1.2 range
-
-        return base_multiplier * confidence_multiplier
-
-    def _get_signal_leverage_multiplier(self, entry_tag: str, signals_advice: dict) -> float:
-        """
-        Calculate leverage multiplier based on signal type
-        """
-        if not entry_tag:
-            return 1.0
-
-        # Signal reliability mapping (optimized weight configuration)
-        signal_reliability = {
-            'RSI_Trend_Confirmation': 1.2,                # RSI signals relatively reliable
-            'RSI_Overbought_Fall': 1.2,
-            'EMA_Golden_Cross_Filtered': 1.3,          # EMA golden cross signal most reliable
-            'EMA_Death_Cross_Filtered': 1.1,           # EMA death cross slightly conservative (differentiated processing)
-            'MACD_Bearish': 1.0,                       # MACD signals conservative
-            'MACD_Bullish': 1.0,
-            'BB_Lower_Bounce': 1.4,                    # BB signal weight increased to 1.4
-            'BB_Upper_Rejection': 1.4,                 # BB signal weight increased to 1.4
-            # Other EMA related signals (differentiated processing)
-            'Strong_Bullish_Follow': 1.2,              # Strong trend following medium weight
-            'Strong_Bearish_Follow': 1.2,
-        }
-
-        base_multiplier = signal_reliability.get(entry_tag, 1.0)
-
-        # Market recommendation bonus (avoidance penalty disabled)
-        if entry_tag in signals_advice.get('recommended_signals', []):
-            base_multiplier *= 1.1  # Additional +10%
-        # 🚀 Avoidance logic disabled - No longer penalize any signals
-
-        return base_multiplier
-    
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         """
         🎯 Multi-timeframe exit signals - Technical confirmation version
@@ -12160,67 +10982,14 @@ Switch reason: {reason}
         # ADX>35 indicates strong trend, need stronger reversal signal to exit
         in_strong_trend = dataframe['adx'] > 35
 
-        try:
-            # === Get 1h time frame data ===
-            df_1h = self.dp.get_pair_dataframe(pair, '1h')
-
-            if df_1h.empty or len(df_1h) < 50:
-                logger.warning(f"Exit signals: {pair} Insufficient 1h data, using only 15m")
-                use_mtf = False
-            else:
-                use_mtf = True
-
-                # Calculate 1h time frame indicators (if not exist)
-                # 🔧 Fix: Use pandas_ta (pta) instead of talib.abstract
-                if 'rsi_14' not in df_1h.columns:
-                    df_1h['rsi_14'] = pta.rsi(df_1h['close'], length=14)
-                if 'ema_21' not in df_1h.columns:
-                    df_1h['ema_21'] = pta.ema(df_1h['close'], length=21)
-                if 'ema_50' not in df_1h.columns:
-                    df_1h['ema_50'] = pta.ema(df_1h['close'], length=50)
-                if 'macd' not in df_1h.columns or 'macd_signal' not in df_1h.columns:
-                    macd = pta.macd(df_1h['close'], fast=12, slow=26, signal=9)
-                    df_1h['macd'] = macd['MACD_12_26_9']
-                    df_1h['macd_signal'] = macd['MACDs_12_26_9']
-                if 'adx' not in df_1h.columns:
-                    adx_data = pta.adx(df_1h['high'], df_1h['low'], df_1h['close'], length=14)
-                    df_1h['adx'] = adx_data['ADX_14']
-
-                # Get 1h latest data
-                h1_current = df_1h.iloc[-1]
-                h1_prev = df_1h.iloc[-2] if len(df_1h) > 1 else h1_current
-
-                # === 1h trend analysis ===
-                h1_close = h1_current['close']
-                h1_ema_21 = h1_current['ema_21']
-                h1_ema_50 = h1_current['ema_50']
-                h1_macd = h1_current['macd']
-                h1_macd_signal = h1_current['macd_signal']
-                h1_adx = h1_current['adx']
-                h1_adx_prev = h1_prev['adx']
-
-                # 1h bullish trend reversal: Price breaks below EMA21 + MACD death cross
-                h1_bullish_reversal = (
-                    (h1_close < h1_ema_21) &  # Break below short-term MA
-                    (h1_macd < h1_macd_signal)  # MACD death cross
-                )
-
-                # 1h bearish trend reversal: Price breaks above EMA21 + MACD golden cross
-                h1_bearish_reversal = (
-                    (h1_close > h1_ema_21) &
-                    (h1_macd > h1_macd_signal)
-                )
-
-                # 1h trend weakening: ADX continuously declining
-                h1_adx_prev2 = df_1h.iloc[-3]['adx'] if len(df_1h) > 2 else h1_adx_prev
-                h1_trend_weakening = (h1_adx < h1_adx_prev) & (h1_adx_prev < h1_adx_prev2)
-
-        except Exception as e:
-            logger.warning(f"Exit signals: {pair} Failed to get 1h data: {e}, using only 15m")
-            use_mtf = False
-            h1_bullish_reversal = False
-            h1_bearish_reversal = False
-            h1_trend_weakening = False
+        # These 1h flags were aligned to each 15m close in populate_indicators.
+        # Do not fetch the full informative timerange here.
+        h1_available = dataframe.get(
+            'h1_available', pd.Series(False, index=dataframe.index)
+        ).fillna(False).astype(bool)
+        h1_bullish_reversal = dataframe.get('h1_bullish_reversal', pd.Series(False, index=dataframe.index)).fillna(False).astype(bool)
+        h1_bearish_reversal = dataframe.get('h1_bearish_reversal', pd.Series(False, index=dataframe.index)).fillna(False).astype(bool)
+        h1_trend_weakening = dataframe.get('h1_trend_weakening', pd.Series(False, index=dataframe.index)).fillna(False).astype(bool)
 
         # === 15m time frame analysis (main time frame) ===
 
@@ -12367,20 +11136,8 @@ Switch reason: {reason}
 
         # 2a. Identify recent peaks (local maximums)
         # Peak definition: Higher than high prices of 2 candles before and after
-        local_peak = (
-            (dataframe['high'] > dataframe['high'].shift(1)) &
-            (dataframe['high'] > dataframe['high'].shift(2)) &
-            (dataframe['high'] > dataframe['high'].shift(-1)) &
-            (dataframe['high'] > dataframe['high'].shift(-2))
-        )
 
         # 2b. Identify recent troughs (local minimums)
-        local_trough = (
-            (dataframe['low'] < dataframe['low'].shift(1)) &
-            (dataframe['low'] < dataframe['low'].shift(2)) &
-            (dataframe['low'] < dataframe['low'].shift(-1)) &
-            (dataframe['low'] < dataframe['low'].shift(-2))
-        )
 
         # 2c. Double top/triple top detection: Within last 20 candles, peaks appear 2-3 times within ±0.5% range
         # Calculate distance between recent peaks and 20-candle highest price
@@ -12460,32 +11217,32 @@ Switch reason: {reason}
         dataframe.loc[exit_long_top, 'exit_tag'] = 'trend_top_reversal'
 
         # Level 1: Dual timeframe strong reversal - Both 15m + 1h confirm reversal (long-term optimization: remove 4h to avoid delay)
-        if use_mtf:
-            exit_long_strong = (
-                long_trend_existed &  # Prerequisite: Had uptrend
-                ~is_sideways &  # Sideways filter: Don't trigger in sideways market
-                (macd_bearish & price_below_ema21 & price_falling) &  # 15m reversal + price falling
-                h1_bullish_reversal &  # 1h reversal
-                volume_confirm &  # Volume confirmation
-                ~exit_long_top  # Exclude already marked top signals
-            )
-            dataframe.loc[exit_long_strong, 'exit_long'] = 1
-            dataframe.loc[exit_long_strong, 'exit_tag'] = 'mtf_strong_reversal'
+        exit_long_strong = (
+            h1_available &  # Evaluate MTF confirmation independently for each candle
+            long_trend_existed &  # Prerequisite: Had uptrend
+            ~is_sideways &  # Sideways filter: Don't trigger in sideways market
+            (macd_bearish & price_below_ema21 & price_falling) &  # 15m reversal + price falling
+            h1_bullish_reversal &  # 1h reversal
+            volume_confirm &  # Volume confirmation
+            ~exit_long_top  # Exclude already marked top signals
+        )
+        dataframe.loc[exit_long_strong, 'exit_long'] = 1
+        dataframe.loc[exit_long_strong, 'exit_tag'] = 'mtf_strong_reversal'
 
         # Level 2: Trend weakening - 15m reversal + 1h trend weakening + RSI falling from high
-        if use_mtf:
-            exit_long_weak = (
-                long_trend_existed &  # Prerequisite: Had uptrend
-                ~is_sideways &  # Sideways filter: Don't trigger in sideways market
-                (macd_bearish & price_below_ema21 & price_falling) &  # 15m reversal + price falling
-                rsi_falling_from_high &  # RSI falling from high (key: momentum reversal confirmation)
-                h1_trend_weakening &  # 1h trend weakening
-                volume_confirm &  # Volume confirmation
-                ~exit_long_strong &  # Exclude already marked strong signals
-                ~exit_long_top  # Exclude already marked top signals
-            )
-            dataframe.loc[exit_long_weak, 'exit_long'] = 1
-            dataframe.loc[exit_long_weak, 'exit_tag'] = 'mtf_trend_weak'
+        exit_long_weak = (
+            h1_available &
+            long_trend_existed &  # Prerequisite: Had uptrend
+            ~is_sideways &  # Sideways filter: Don't trigger in sideways market
+            (macd_bearish & price_below_ema21 & price_falling) &  # 15m reversal + price falling
+            rsi_falling_from_high &  # RSI falling from high (key: momentum reversal confirmation)
+            h1_trend_weakening &  # 1h trend weakening
+            volume_confirm &  # Volume confirmation
+            ~exit_long_strong &  # Exclude already marked strong signals
+            ~exit_long_top  # Exclude already marked top signals
+        )
+        dataframe.loc[exit_long_weak, 'exit_long'] = 1
+        dataframe.loc[exit_long_weak, 'exit_tag'] = 'mtf_trend_weak'
 
         # ❌ Delete original level 3: RSI>80 extreme signal (too sensitive for long-term strategy, false triggers during short pullbacks)
 
@@ -12549,32 +11306,32 @@ Switch reason: {reason}
         dataframe.loc[exit_short_bottom, 'exit_tag'] = 'trend_bottom_reversal'
 
         # Level 1: Dual timeframe strong reversal - Both 15m + 1h confirm reversal (long-term optimization: remove 4h to avoid delay)
-        if use_mtf:
-            exit_short_strong = (
-                short_trend_existed &  # Prerequisite: Had downtrend
-                ~is_sideways &  # Sideways filter: Don't trigger in sideways market
-                (macd_bullish & price_above_ema21 & price_rising) &  # 15m reversal + price rising
-                h1_bearish_reversal &  # 1h reversal
-                volume_confirm &  # Volume confirmation
-                ~exit_short_bottom  # Exclude already marked bottom signals
-            )
-            dataframe.loc[exit_short_strong, 'exit_short'] = 1
-            dataframe.loc[exit_short_strong, 'exit_tag'] = 'mtf_strong_reversal'
+        exit_short_strong = (
+            h1_available &
+            short_trend_existed &  # Prerequisite: Had downtrend
+            ~is_sideways &  # Sideways filter: Don't trigger in sideways market
+            (macd_bullish & price_above_ema21 & price_rising) &  # 15m reversal + price rising
+            h1_bearish_reversal &  # 1h reversal
+            volume_confirm &  # Volume confirmation
+            ~exit_short_bottom  # Exclude already marked bottom signals
+        )
+        dataframe.loc[exit_short_strong, 'exit_short'] = 1
+        dataframe.loc[exit_short_strong, 'exit_tag'] = 'mtf_strong_reversal'
 
         # Level 2: Trend weakening - 15m reversal + 1h trend weakening + RSI rising from low
-        if use_mtf:
-            exit_short_weak = (
-                short_trend_existed &  # Prerequisite: Had downtrend
-                ~is_sideways &  # Sideways filter: Don't trigger in sideways market
-                (macd_bullish & price_above_ema21 & price_rising) &  # 15m reversal + price rising
-                rsi_rising_from_low &  # RSI rising from low (key: momentum reversal confirmation)
-                h1_trend_weakening &  # 1h trend weakening
-                volume_confirm &  # Volume confirmation
-                ~exit_short_strong &  # Exclude already marked strong signals
-                ~exit_short_bottom  # Exclude already marked bottom signals
-            )
-            dataframe.loc[exit_short_weak, 'exit_short'] = 1
-            dataframe.loc[exit_short_weak, 'exit_tag'] = 'mtf_trend_weak'
+        exit_short_weak = (
+            h1_available &
+            short_trend_existed &  # Prerequisite: Had downtrend
+            ~is_sideways &  # Sideways filter: Don't trigger in sideways market
+            (macd_bullish & price_above_ema21 & price_rising) &  # 15m reversal + price rising
+            rsi_rising_from_low &  # RSI rising from low (key: momentum reversal confirmation)
+            h1_trend_weakening &  # 1h trend weakening
+            volume_confirm &  # Volume confirmation
+            ~exit_short_strong &  # Exclude already marked strong signals
+            ~exit_short_bottom  # Exclude already marked bottom signals
+        )
+        dataframe.loc[exit_short_weak, 'exit_short'] = 1
+        dataframe.loc[exit_short_weak, 'exit_tag'] = 'mtf_trend_weak'
 
         # ❌ Delete original level 3: RSI<20 extreme signal (too sensitive for long-term strategy, false triggers during short bounce)
 
@@ -12706,12 +11463,20 @@ Switch reason: {reason}
         try:
             # Get the latest data
             dataframe = self.get_dataframe_with_indicators(pair, self.timeframe)
+            dataframe = self._closed_candles_as_of(dataframe, current_time)
             if dataframe.empty:
-                return proposed_stake
+                return 0.0
 
-            # Get the market state
-            market_state = dataframe['market_state'].iloc[-1] if 'market_state' in dataframe.columns else 'sideways'
-            volatility = dataframe['atr_p'].iloc[-1] if 'atr_p' in dataframe.columns else 0.02
+            # Determine this pair's regime from data available at the callback time.
+            current_data = dataframe.iloc[-1]
+            current_regime = current_data.get('market_regime', None)
+            if current_regime not in self.regime_manager.regime_configs:
+                current_regime = self.regime_manager.classify_market_regime(dataframe)
+            market_state = str(current_regime)
+            regime_profile = self.regime_manager.regime_configs.get(
+                market_state, self.regime_manager.regime_configs['transition']
+            )
+            volatility = float(current_data.get('atr_p', 0.02))
             
             # === 🎯 Coin risk identification system ===
             coin_risk_tier = self.identify_coin_risk_tier(pair, dataframe)
@@ -12730,8 +11495,15 @@ Switch reason: {reason}
                 if coin_risk_tier != 'mainstream':
                     coin_risk_multiplier = max(coin_risk_multiplier, 1.0)
             
-            # Calculate dynamic position size
-            position_size_ratio = self.calculate_position_size(current_rate, market_state, pair)
+            # Use this pair's regime profile directly; avoid mutable cross-pair manager state.
+            side_normalized = str(side).lower()
+            confidence_column = 'entry_confidence_short' if side_normalized in ('short', 'sell') else 'entry_confidence_long'
+            signal_confidence = float(np.clip(current_data.get(confidence_column, 0.5), 0.0, 1.0))
+            if not np.isfinite(signal_confidence):
+                signal_confidence = 0.5
+            profile_position = sum(regime_profile['position_range']) / 2.0
+            risk_scale = min(1.0, regime_profile['risk_per_trade'] / 0.005)
+            position_size_ratio = profile_position * risk_scale * (0.75 + 0.50 * signal_confidence)
 
             # Get account balance
             available_balance = self.wallets.get_free(self.config['stake_currency'])
@@ -12742,30 +11514,28 @@ Switch reason: {reason}
             tradable_balance = available_balance * tradable_ratio
 
             # === Apply coin risk multiplier to position calculation ===
-            # 🎯 Modify fund allocation: use more funds for initial trades
-            # Initial position uses 50% of funds, reserve 50% for DCA
-            dca_reserved_balance = tradable_balance * 0.50  # 50% reserved for DCA
-            initial_balance_for_trade = tradable_balance * 0.50  # 50% used for initial position
+            # Size the initial entry from the current regime budget
+            # DCA is disabled, so size initial entries from the full configured tradable balance.
+            initial_balance_for_trade = tradable_balance
 
-            # Base position calculation (based on reserved funds)
+            # Base position calculation from the active regime fraction
             base_calculated_stake = initial_balance_for_trade * position_size_ratio
 
             # Apply coin risk multiplier (low-risk coins automatically use small positions)
             calculated_stake = base_calculated_stake * coin_risk_multiplier
             
-            # Calculate dynamic leverage
-            dynamic_leverage = self.calculate_leverage(market_state, volatility, pair, current_time)
-            
-            # Note: In Freqtrade, leverage is set using the leverage() method; only the base position is calculated here.
-            # Leverage will be applied by the system automatically, no need to manually multiply by leverage
-            # leveraged_stake = calculated_stake * dynamic_leverage  # Remove this line
+            # Freqtrade passes the resolved leverage from leverage() into this callback.
+            # Use it for diagnostics without recalculating or multiplying the collateral stake.
+            actual_leverage = float(leverage)
             leveraged_stake = calculated_stake  # Only return the base position
 
             # Record leverage application process
-            base_position_value = calculated_stake
 
-            # Ensure within limits
-            final_stake = max(min_stake or 0, min(leveraged_stake, max_stake))
+            # Do not let exchange minimum stake silently exceed the regime risk budget.
+            if min_stake is not None and leveraged_stake < min_stake:
+                self._log_message(f'Entry skipped {pair}: regime stake {leveraged_stake:.4f} below minimum {min_stake:.4f}', importance='summary')
+                return 0.0
+            final_stake = min(leveraged_stake, max_stake)
             
             # Detailed leverage application logs
             risk_tier_labels = {
@@ -12781,7 +11551,6 @@ Switch reason: {reason}
                 balance=f"{available_balance:.2f}",
                 tradable_ratio=f"{tradable_ratio:.0%}",
                 tradable_balance=f"{tradable_balance:.2f}",
-                dca_reserved=f"{dca_reserved_balance:.2f}",
                 initial_pool=f"{initial_balance_for_trade:.2f}",
                 risk_tier=coin_risk_tier,
                 risk_label=risk_tier_labels.get(coin_risk_tier, coin_risk_tier),
@@ -12789,36 +11558,30 @@ Switch reason: {reason}
                 base_position=f"{base_calculated_stake:.2f}",
                 risk_multiplier=f"{coin_risk_multiplier:.2f}",
                 adjusted_position=f"{calculated_stake:.2f}",
-                leverage=f"{int(dynamic_leverage)}x",
+                leverage=f"{int(actual_leverage)}x",
                 final_amount=f"{final_stake:.2f}",
                 # 🔧 Fix Bug #3: Prevent division by zero
                 expected_quantity=f"{final_stake / max(current_rate, 1e-8):.6f}",
                 decision_time=str(current_time),
             )
 
-            # Important: Set the strategy's current leverage (for Freqtrade use)
-            if hasattr(self, '_current_leverage'):
-                self._current_leverage[pair] = int(dynamic_leverage)
-            else:
-                self._current_leverage = {pair: int(dynamic_leverage)}
-
             # Record detailed risk calculation logs
             self._log_risk_calculation_details(pair, {
                 'current_price': current_rate,
                 'planned_position': position_size_ratio,
-                'stoploss_level': abs(self.stoploss),
-                'leverage': dynamic_leverage,
+                'stoploss_level': regime_profile['max_loss'],
+                'leverage': actual_leverage,
                 'market_state': market_state,
                 'volatility': volatility,
                 'side': side,
                 'entry_tag': entry_tag,
             }, {
-                'risk_amount': final_stake * abs(self.stoploss),
-                'risk_percentage': (final_stake * abs(self.stoploss)) / tradable_balance,
-                'max_loss': final_stake * abs(self.stoploss),
+                'risk_amount': final_stake * regime_profile['max_loss'],
+                'risk_percentage': (final_stake * regime_profile['max_loss']) / tradable_balance,
+                'max_loss': final_stake * regime_profile['max_loss'],
                 'adjusted_position': position_size_ratio,
-                'suggested_leverage': dynamic_leverage,
-                'risk_rating': self._calculate_risk_rating(final_stake * abs(self.stoploss) / tradable_balance),
+                'suggested_leverage': actual_leverage,
+                'risk_rating': self._calculate_risk_rating(final_stake * regime_profile['max_loss'] / tradable_balance),
                 'rating_reason': f'Based on {market_state} market conditions and {volatility*100:.1f}% volatility'
             })
             
@@ -12842,40 +11605,120 @@ Switch reason: {reason}
             float: Entry confidence score (0-1), default 0.7
         """
         try:
+            try:
+                cached_confidence = trade.get_custom_data(
+                    key='ultrasmart_entry_confidence',
+                    default=None,
+                )
+                if cached_confidence is not None:
+                    cached_confidence = float(cached_confidence)
+                    if np.isfinite(cached_confidence):
+                        return float(np.clip(cached_confidence, 0.0, 1.0))
+            except Exception:
+                pass
+
             pair = trade.pair
             dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
 
             if dataframe.empty:
                 return 0.7  # Default medium confidence
 
-            # Find the K-line closest to the entry time
-            entry_time = trade.open_date_utc.replace(tzinfo=None)
-            dataframe_times = pd.to_datetime(dataframe.index).tz_localize(None)
-            time_diff = abs(dataframe_times - entry_time)
+            # Use the latest fully closed candle available at entry. Freqtrade
+            # dataframes normally have a RangeIndex, so the candle timestamp
+            # must come from the `date` column rather than the row index.
+            entry_time = pd.Timestamp(trade.open_date_utc)
+            if entry_time.tzinfo is None:
+                entry_time = entry_time.tz_localize('UTC')
+            else:
+                entry_time = entry_time.tz_convert('UTC')
 
-            # Use argmin() to get the index of the minimum value
-            closest_pos = time_diff.argmin()
-            closest_idx = dataframe.index[closest_pos]
+            if 'date' in dataframe.columns:
+                candle_times = pd.DatetimeIndex(
+                    pd.to_datetime(dataframe['date'], utc=True, errors='coerce')
+                )
+            elif isinstance(dataframe.index, pd.DatetimeIndex):
+                candle_times = pd.DatetimeIndex(
+                    pd.to_datetime(dataframe.index, utc=True, errors='coerce')
+                )
+            else:
+                return 0.7
+
+            candle_duration = pd.Timedelta(self.timeframe)
+            closed_candle_positions = np.flatnonzero(
+                ((candle_times + candle_duration) <= entry_time) & ~candle_times.isna()
+            )
+            if closed_candle_positions.size == 0:
+                return 0.7
+
+            entry_candle_pos = int(closed_candle_positions[-1])
+            entry_candle_idx = dataframe.index[entry_candle_pos]
 
             # Read the corresponding confidence score based on the trading direction.
             if not trade.is_short:
-                entry_confidence = dataframe.loc[closest_idx, 'entry_confidence_long']
+                entry_confidence = dataframe.loc[entry_candle_idx, 'entry_confidence_long']
             else:
-                entry_confidence = dataframe.loc[closest_idx, 'entry_confidence_short']
+                entry_confidence = dataframe.loc[entry_candle_idx, 'entry_confidence_short']
 
-            return float(entry_confidence) if not pd.isna(entry_confidence) else 0.7
+            if pd.isna(entry_confidence):
+                return 0.7
+
+            entry_confidence = float(np.clip(float(entry_confidence), 0.0, 1.0))
+            try:
+                trade.set_custom_data(
+                    key='ultrasmart_entry_confidence',
+                    value=entry_confidence,
+                )
+            except Exception:
+                pass
+            return entry_confidence
 
         except Exception as e:
             logger.warning(f"Failed to get entry_confidence for {trade.pair}: {e}")
             return 0.7  # Default medium confidence
+
+    def order_filled(self, pair: str, trade: Trade, order, current_time: datetime, **kwargs) -> None:
+        """Record a take-profit level only after its adjustment order fills."""
+        order_tag = getattr(order, 'ft_order_tag', None)
+        if not isinstance(order_tag, str) or not order_tag.startswith('us_tp_'):
+            return
+
+        try:
+            level = int(order_tag.rsplit('_', 1)[1])
+            if level not in (1, 2, 3):
+                return
+            state = self._get_profit_exit_state(trade)
+            completed_levels = state.setdefault('completed_levels', [])
+            if level not in completed_levels:
+                completed_levels.append(level)
+                self._save_profit_exit_state(trade, state)
+                logger.info(f"Take-profit level {level} filled for {pair}.")
+        except Exception as exc:
+            logger.warning(f"Could not record take-profit fill for {pair}: {exc}")
 
     def adjust_trade_position(self, trade: Trade, current_time: datetime,
                             current_rate: float, current_profit: float,
                             min_stake: Optional[float], max_stake: float,
                             current_entry_rate: float, current_exit_rate: float,
                             current_entry_profit: float, current_exit_profit: float,
-                            **kwargs) -> Optional[float]:
+                            **kwargs) -> Optional[float | tuple[float, str]]:
         """🎯 2025 Scientific DCA System + Dynamic Batch Profit Taking"""
+
+        # Preserve the remaining size of an in-flight tagged take-profit order.
+        # This prevents partial fills from causing the ratio to be applied a
+        # second time to the already reduced position.
+        for open_order in getattr(trade, 'open_orders', []):
+            order_tag = getattr(open_order, 'ft_order_tag', None)
+            if isinstance(order_tag, str) and order_tag.startswith('us_tp_'):
+                try:
+                    order_stake = float(getattr(open_order, 'stake_amount'))
+                    filled_stake = float(getattr(open_order, 'stake_amount_filled', 0.0) or 0.0)
+                    remaining_stake = max(0.0, order_stake - filled_stake)
+                    if remaining_stake > 0:
+                        return -remaining_stake, order_tag
+                except (TypeError, ValueError, AttributeError):
+                    # The normal target calculation below remains the fallback
+                    # for older Freqtrade versions without filled stake data.
+                    break
 
         # === 🎯 Fixed-batch profit-taking system (solves the problem of chaotic ledgers)===
         if current_profit > 0:
@@ -12886,14 +11729,11 @@ Switch reason: {reason}
             # Retrieve entry_confidence upon opening a position (using the new helper function).
             entry_confidence = self._get_entry_confidence(trade)
 
-            # Track completed batches
-            if not hasattr(self, '_profit_exits'):
-                self._profit_exits = {}
-
             trade_key = f"{pair}_{trade.id}"
+            profit_exit_state = self._get_profit_exit_state(trade)
 
-            # ✅ Initial setup: Fixed profit target and percentage (calculated only once)
-            if trade_key not in self._profit_exits:
+            # Initialize fixed targets only once, persisting them with the trade.
+            if not profit_exit_state.get('targets'):
                 # Obtain market indicators at the time of opening a position
                 try:
                     dataframe_now, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
@@ -12950,50 +11790,52 @@ Switch reason: {reason}
                     for ratio in base_ratios
                 ]
 
+                # Trade custom data is JSON serialized by Freqtrade; convert
+                # numpy scalar values before persisting it.
+                fixed_targets = [float(value) for value in fixed_targets]
+                fixed_ratios = [float(value) for value in fixed_ratios]
+
                 # Save fixed parameters
-                self._profit_exits[trade_key] = {
+                profit_exit_state = {
                     'targets': fixed_targets,              # ✅ Fixed Target
                     'ratios': fixed_ratios,                # ✅ Fixed Ratio
                     'completed_levels': [],
-                    'actual_exited_stake': 0.0             # ✅ Record the actual amount exited
+                    'peak_profit': float(current_profit),
                 }
+                self._save_profit_exit_state(trade, profit_exit_state)
 
-            # Use the saved fixed parameters
-            fixed_targets = self._profit_exits[trade_key]['targets']
-            fixed_ratios = self._profit_exits[trade_key]['ratios']
+            # Keep the highest profit persistently for drawdown protection.
+            if current_profit > float(profit_exit_state.get('peak_profit', current_profit)):
+                profit_exit_state['peak_profit'] = current_profit
+                self._save_profit_exit_state(trade, profit_exit_state)
+
+            fixed_targets = profit_exit_state['targets']
+            fixed_ratios = profit_exit_state['ratios']
 
             # Check each batch
             for level, (target, ratio) in enumerate(zip(fixed_targets, fixed_ratios), 1):
-                if level in self._profit_exits[trade_key]['completed_levels']:
+                if level in profit_exit_state.get('completed_levels', []):
                     continue
 
                 if current_profit >= target:
-                    # Trigger Exit
-                    self._profit_exits[trade_key]['completed_levels'].append(level)
-
-                    # === 🔒 Low confidence full liquidation mechanism ===
+                    # Completion is recorded only by order_filled(), so a
+                    # canceled or unfilled adjustment remains eligible.
                     if self.low_confidence_full_exit and entry_confidence <= self.confidence_threshold_low and level == 3:
-                        # Calculate remaining positions
-                        already_exited_stake = self._profit_exits[trade_key]['actual_exited_stake']
-                        remaining_stake = trade.stake_amount - already_exited_stake
-
-                        # Record the amount withdrawn this time.
-                        self._profit_exits[trade_key]['actual_exited_stake'] += remaining_stake
+                        remaining_stake = trade.stake_amount
 
                         if self.enable_dca_logging:
                             logger.info(
                                 f"🔒 Low confidence, sell all L{level} {pair}: "
                                 f"confidence={entry_confidence:.2f}, profit={current_profit:.1%}, "
-                                f"already exited={already_exited_stake:.2f}, remaining stake={remaining_stake:.2f} (all remaining)"
+                                f"remaining stake={remaining_stake:.2f} (all remaining)"
                             )
 
-                        return -remaining_stake
+                        return -remaining_stake, f"us_tp_{level}"
                     else:
                         # Normal batch exit
+                        # stake_amount is the current remainder, not the
+                        # original stake. Apply each ratio to that remainder.
                         stake_to_exit = trade.stake_amount * ratio
-
-                        # ✅ Record the actual amount exited
-                        self._profit_exits[trade_key]['actual_exited_stake'] += stake_to_exit
 
                         if self.enable_dca_logging:
                             logger.info(
@@ -13002,76 +11844,23 @@ Switch reason: {reason}
                                 f"exit={ratio:.0%}, amount={stake_to_exit:.2f}"
                             )
 
-                        return -stake_to_exit
-
-        # === 🛡️ Profit Drawdown Protection System (Medium-to-High Confidence Trading) ===
-        if current_profit > 0 and self.enable_profit_protection:
-            # Get entry confidence (if not already retrieved)
-            if 'entry_confidence' not in locals():
-                entry_confidence = self._get_entry_confidence(trade)
-
-            # Only enable profit protection for medium-high confidence trades
-            if entry_confidence > self.confidence_threshold_low:
-                pair = trade.pair
-                trade_key = f"{pair}_{trade.id}"
-
-                # Initialize profit protection tracking
-                if not hasattr(self, '_profit_protection'):
-                    self._profit_protection = {}
-
-                if trade_key not in self._profit_protection:
-                    self._profit_protection[trade_key] = {
-                        'peak_profit': current_profit,
-                        'all_exits_completed': False
-                    }
-
-                # Check if all 3 profit-taking batches are completed
-                if hasattr(self, '_profit_exits') and trade_key in self._profit_exits:
-                    completed_levels = self._profit_exits[trade_key].get('completed_levels', [])
-                    all_completed = len(completed_levels) >= 3
-                    self._profit_protection[trade_key]['all_exits_completed'] = all_completed
-
-                    # Only enable pullback protection after completing all partial profit-taking
-                    if all_completed:
-                        # Update peak profit
-                        if current_profit > self._profit_protection[trade_key]['peak_profit']:
-                            self._profit_protection[trade_key]['peak_profit'] = current_profit
-
-                        peak_profit = self._profit_protection[trade_key]['peak_profit']
-                        drawdown_threshold = peak_profit * self.profit_drawdown_threshold
-
-                        # Check if drawdown exceeds threshold
-                        if current_profit < drawdown_threshold:
-                            # Trigger profit protection, close all remaining positions
-                            # ✅ Calculate remaining stake based on actual exits
-                            already_exited_stake = self._profit_exits[trade_key].get('actual_exited_stake', 0.0)
-                            remaining_stake = trade.stake_amount - already_exited_stake
-
-                            if self.enable_dca_logging:
-                                logger.info(
-                                    f"🛡️ Profit pullback protection triggered {pair}: "
-                                    f"Peak={peak_profit:.1%}, Current={current_profit:.1%}, "
-                                    f"Pullback={(peak_profit - current_profit)/peak_profit:.1%}, "
-                                    f"Threshold={self.profit_drawdown_threshold:.0%}, "
-                                    f"Exited={already_exited_stake:.2f}, Close={remaining_stake:.2f} (remaining)"
-                                )
-
-                            # Return negative value to close all remaining positions
-                            return -remaining_stake
+                        return -stake_to_exit, f"us_tp_{level}"
 
         # === 🔧 DCA function switch check ===
         if not self.enable_dca:
             return None
 
         # Check DCA count limit
-        if trade.nr_of_successful_entries >= self.max_dca_orders:
+        # nr_of_successful_entries includes the initial order; compare only
+        # the additional entries against the configured strategy limit.
+        if trade.nr_of_successful_entries - 1 >= self.max_dca_orders:
             return None
 
         # === 🔬 Phase 1: Scientific position validation ===
         optimal_dca_result = self._calculate_optimal_dca_position(trade, current_rate, current_profit)
 
         if not optimal_dca_result['should_dca']:
-            if self.enable_dca_logging:
+            if self.enable_dca_logging and not self._is_backtest_mode():
                 self.event_log.info(
                     "dca_skipped",
                     pair=trade.pair,
@@ -13245,7 +12034,7 @@ Switch reason: {reason}
         try:
             # === Basic condition check ===
             dca_level = trade.nr_of_successful_entries + 1
-            max_dca = self.max_dca_orders
+            max_dca = self.max_dca_orders + 1  # dca_level includes the initial entry
 
             # Maximum DCA count reached
             if dca_level > max_dca:
@@ -13446,13 +12235,13 @@ Switch reason: {reason}
         base_spacing = max(0.015, volatility_factor * 2.5)
         optimal_spacings = []
         # 🔧 Fix Bug #1: Generate enough spacing to avoid array overflow
-        # max_dca_orders=5, so need at least 6 elements (dca_level could be 1-6)
-        for level in range(1, self.max_dca_orders + 2):  # +2 to ensure enough
+        # dca_level includes the initial entry, so allow levels 1 through
+        # max_dca_orders + 1 (the configured number of additional entries).
+        for level in range(1, self.max_dca_orders + 2):
             spacing = base_spacing * (1.0 + (level - 1) * 0.35)
             optimal_spacings.append(spacing)
 
-        # Changed to >= check, prevent overflow
-        if dca_level >= len(optimal_spacings):
+        if dca_level > len(optimal_spacings):
             return {'should_dca': False, 'reason': f'Exceeds max DCA level {len(optimal_spacings)-1}'}
 
         spacing = optimal_spacings[dca_level - 1]
@@ -13752,7 +12541,7 @@ Switch reason: {reason}
             dca_log = f"""
 ==================== DCA Addition Decision Analysis ====================
 Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} | Pair: {trade.pair}
-Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders}
+Addition count: #{trade.nr_of_successful_entries} / Max {self.max_dca_orders}
 
 📊 Current Trade Status:
 ├─ Entry price: ${trade.open_rate:.6f}
@@ -13852,8 +12641,6 @@ Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders
         except Exception:
             return {'error': 'Unable to generate DCA performance report'}
 
-    # Removed custom_stoploss - Using fixed stop loss is simpler and more reliable
-
     # Removed _analyze_smart_stoploss_conditions - Simplified stop loss logic
 
     # Removed _log_smart_stoploss_decision - Simplified logging
@@ -13861,11 +12648,70 @@ Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders
     def custom_exit(self, pair: str, trade: Trade, current_time: datetime, current_rate: float,
                    current_profit: float, **kwargs) -> Optional[str]:
         """
-        🎯 Custom Exit - Disabled
-
-        Exit is completely controlled by multi-timeframe technical indicators in populate_exit_trend
-        This function is kept only for framework compatibility
+        Apply trade-level emergency, maximum-hold, and post-scale-out protection.
         """
+        try:
+            hours_held = max(
+                0.0,
+                (current_time - trade.open_date_utc).total_seconds() / 3600,
+            )
+            enter_tag = trade.enter_tag or ''
+            entry_confidence = self._get_entry_confidence(trade)
+            quality_grade = self.calculate_signal_quality_grade(
+                entry_confidence * 10.0,
+                enter_tag,
+            )
+
+            max_hold_hours = self._max_holding_hours(quality_grade, enter_tag)
+
+            profit_exit_state = self._get_profit_exit_state(trade)
+            if self.enable_profit_protection and len(profit_exit_state.get('completed_levels', [])) >= 3:
+                peak_profit = float(profit_exit_state.get('peak_profit', current_profit))
+                if current_profit > peak_profit:
+                    peak_profit = current_profit
+                    profit_exit_state['peak_profit'] = peak_profit
+                    self._save_profit_exit_state(trade, profit_exit_state)
+
+                if peak_profit > 0 and current_profit <= peak_profit * self.profit_drawdown_threshold:
+                    return 'profit_drawdown_protection'
+
+            dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            dataframe = self._closed_candles_as_of(dataframe, current_time)
+            current_candle = pd.Series({'atr_p': 0.02})
+            if not dataframe.empty:
+                current_candle = dataframe.iloc[-1]
+                regime_row = self.regime_manager.latest_regime_snapshot(dataframe)
+                current_regime = str(regime_row['market_regime'])
+                regime_confidence = float(regime_row['regime_confidence'])
+
+                regime_hold_limits = {
+                    'bull_trend': 36, 'bear_trend': 36,
+                    'range': 12, 'transition': 6, 'choppy': 6,
+                }
+                max_hold_hours = min(max_hold_hours, regime_hold_limits.get(current_regime, 6))
+                if current_regime == 'choppy' and current_profit <= -0.01:
+                    return 'choppy_risk_exit'
+                if regime_confidence >= 0.70:
+                    if not trade.is_short and current_regime == 'bear_trend':
+                        return 'regime_invalidation'
+                    if trade.is_short and current_regime == 'bull_trend':
+                        return 'regime_invalidation'
+
+            emergency = self._check_emergency_circuit_breaker(
+                current_profit=current_profit,
+                hours_held=hours_held,
+                current_candle=current_candle,
+                pair=pair,
+            )
+            if emergency:
+                return 'emergency_circuit_breaker'
+
+            if hours_held >= max_hold_hours:
+                return 'regime_max_hold_time' if not dataframe.empty else 'maximum_hold_time'
+
+        except Exception as exc:
+            logger.error(f"Custom exit evaluation failed for {pair}: {exc}")
+
         return None
 
     
@@ -13953,22 +12799,28 @@ Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders
                     # Calculate pure price gain (not considering leverage, fees)
                     entry_price = trade.open_rate
                     current_price = rate
-                    peak_price = getattr(trade, 'max_rate', current_price)  # Peak price
+                    peak_price = getattr(
+                        trade,
+                        'min_rate' if trade.is_short else 'max_rate',
+                        current_price,
+                    )
+                    if peak_price is None:
+                        peak_price = current_price
 
                     # 🔧 Fix Bug #3: Add zero division protection
                     if entry_price == 0 or current_price == 0 or peak_price == 0:
                         return True  # Allow exit when price is abnormal
 
-                    # Long: Calculate price gain
+                    # Calculate gain from entry, using the favorable extreme
+                    # for the trade direction.
                     if not trade.is_short:
                         current_gain = (current_price / entry_price - 1) * 100  # Current gain
                         peak_gain = (peak_price / entry_price - 1) * 100  # Peak gain
                         pullback_from_peak = (peak_price - current_price) / peak_price * 100  # Pullback from peak
-                    # Short: Calculate price decline
                     else:
-                        current_gain = (entry_price / current_price - 1) * 100  # Current decline
-                        peak_gain = (entry_price / peak_price - 1) * 100  # Peak decline
-                        pullback_from_peak = (current_price - peak_price) / current_price * 100  # Rebound from peak
+                        current_gain = (entry_price - current_price) / entry_price * 100
+                        peak_gain = (entry_price - peak_price) / entry_price * 100
+                        pullback_from_peak = (current_price - peak_price) / peak_price * 100
 
                     # === Strategy 1: Large gain protection (current gain >15%) ===
                     if current_gain > 15:
@@ -14109,16 +12961,9 @@ Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders
             # === 3. Clean tracking data (prevent memory leaks) ===
             trade_key = f"{pair}_{trade.id}"
 
-            # Clean batch profit-taking tracking data
-            if hasattr(self, '_profit_taking_tracker') and trade_key in self._profit_taking_tracker:
-                del self._profit_taking_tracker[trade_key]
-
-            # 🔧 Fix Bug #2: Clean up newly added batch profit-taking and profit protection tracking data
+            # Clean in-memory take-profit state
             if hasattr(self, '_profit_exits') and trade_key in self._profit_exits:
                 del self._profit_exits[trade_key]
-
-            if hasattr(self, '_profit_protection') and trade_key in self._profit_protection:
-                del self._profit_protection[trade_key]
 
             # Clean smart trailing stop status
             if hasattr(self, '_trailing_stop_state') and trade_key in self._trailing_stop_state:
@@ -14372,65 +13217,76 @@ Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders
 
             # 3. Extreme volatility check
             dataframe = self.get_dataframe_with_indicators(pair, self.timeframe)
-            if not dataframe.empty:
-                current_atr_p = dataframe['atr_p'].iloc[-1] if 'atr_p' in dataframe.columns else 0.02
-                if current_atr_p > 0.06:  # Extremely high volatility
-                    logger.warning(f"Volatility too high, cancelling trade: {pair}")
+            dataframe = self._closed_candles_as_of(dataframe, current_time)
+            if dataframe.empty:
+                logger.warning(f"No fully closed candles available; rejecting entry: {pair}")
+                return False
+
+            current_atr_p = float(dataframe.iloc[-1].get('atr_p', 0.02))
+            if current_atr_p > 0.06:
+                logger.warning(f"Volatility too high, cancelling trade: {pair}")
+                return False
+            current_data = dataframe.iloc[-1]
+            regime = self.regime_manager.classify_market_regime(dataframe)
+            close = float(current_data.get('close', rate))
+            ema_50 = float(current_data.get('ema_50', close))
+            ema_200 = float(current_data.get('ema_200', close))
+            adx = float(current_data.get('adx', 0.0))
+            normalized_side = side.lower() if isinstance(side, str) else ''
+            is_long_entry = normalized_side in ('buy', 'long')
+            is_short_entry = normalized_side in ('sell', 'short')
+            if not (is_long_entry or is_short_entry):
+                logger.warning(f"Unknown trade side {side}; rejecting entry: {pair}")
+                return False
+
+            if regime == 'choppy':
+                logger.info(f"Choppy regime; rejecting entry: {pair}")
+                return False
+            if regime == 'bull_trend' and (not is_long_entry or close <= ema_50):
+                return False
+            if regime == 'bear_trend' and (not is_short_entry or close >= ema_50):
+                return False
+            if regime == 'range':
+                recent = dataframe.tail(20)
+                highest = float(recent['high'].max())
+                lowest = float(recent['low'].min())
+                price_position_now = (close - lowest) / max(highest - lowest, 1e-12)
+                rsi_now = float(current_data.get('rsi_14', 50.0))
+                if is_long_entry and not (price_position_now <= 0.20 and rsi_now <= 40):
+                    return False
+                if is_short_entry and not (price_position_now >= 0.80 and rsi_now >= 60):
+                    return False
+            if regime == 'transition':
+                if is_long_entry and not (close > ema_50 > ema_200 and adx >= 15):
+                    return False
+                if is_short_entry and not (close < ema_50 < ema_200 and adx >= 15):
                     return False
 
-                current_data = dataframe.iloc[-1]
-
-                # Record entry signal summary
-                normalized_side = side.lower() if isinstance(side, str) else ''
-                if normalized_side in ('buy', 'long'):
-                    trade_side = 'long'
-                elif normalized_side in ('sell', 'short'):
-                    trade_side = 'short'
-                else:
-                    trade_side = 'long'
-                    logger.warning(f"Unknown trade side {side}, defaulting to long: {pair}")
-
-                self._log_entry_signal(pair, trade_side, current_data)
-
-                # === 🎯 Pre-calculate price targets and risk control parameters ===
-                # Get current leverage
-                current_leverage = getattr(self, '_current_leverage', {}).get(pair, 10)
-
-                # Note: Trailing stop parameters are now calculated dynamically in custom_stoploss, no pre-setting needed
-
-                # Calculate ATR price value
-                atr_value = current_atr_p * rate
-
-                # Get all leverage-adjusted parameters
-                is_short_trade = normalized_side in ('sell', 'short')
-
-                leverage_params = self.calculate_leverage_adjusted_params(
-                    leverage=current_leverage,
-                    atr_value=atr_value,
-                    entry_price=rate,
-                    is_short=is_short_trade
-                )
-
-                # Store to trade metadata (for later use)
-                if not hasattr(self, '_trade_targets'):
-                    self._trade_targets = {}
-
-                self._trade_targets[pair] = {
-                    'entry_price': rate,
-                    'entry_time': current_time,
-                    'leverage': current_leverage,
-                    'side': side,
-                    'leverage_params': leverage_params,
-                    'stop_loss_price': leverage_params['stop_loss']['price'],
-                    'take_profit_prices': leverage_params['take_profit'],
-                    'dca_levels': leverage_params['dca']['price_levels'],
-                    'trailing_activation': leverage_params['trailing_stop']['activation_price']
-                }
-
-                # === 🔥 Detailed log output (show all price targets) ===
-                self._log_trade_entry_targets(pair, rate, leverage_params)
-
-
+            # Record entry signal summary and cache only current, as-of-entry targets.
+            trade_side = 'long' if is_long_entry else 'short'
+            self._log_entry_signal(pair, trade_side, current_data)
+            current_leverage = getattr(self, '_current_leverage', {}).get(pair, 1)
+            atr_value = current_atr_p * rate
+            leverage_params = self.calculate_leverage_adjusted_params(
+                leverage=current_leverage,
+                atr_value=atr_value,
+                entry_price=rate,
+                is_short=is_short_entry,
+            )
+            if not hasattr(self, '_trade_targets'):
+                self._trade_targets = {}
+            self._trade_targets[pair] = {
+                'entry_price': rate,
+                'entry_time': current_time,
+                'leverage': current_leverage,
+                'side': side,
+                'leverage_params': leverage_params,
+                'stop_loss_price': leverage_params['stop_loss']['price'],
+                'take_profit_prices': leverage_params['take_profit'],
+                'dca_levels': leverage_params['dca']['price_levels'],
+                'trailing_activation': leverage_params['trailing_stop']['activation_price'],
+            }
+            self._log_trade_entry_targets(pair, rate, leverage_params)
             self._log_message(
                 f"Trade confirmation passed: {pair} {side} {amount} @ {rate}",
                 importance="summary"
@@ -14454,87 +13310,34 @@ Addition count: #{trade.nr_of_successful_entries + 1} / Max {self.max_dca_orders
     def leverage(self, pair: str, current_time: datetime, current_rate: float,
                  proposed_leverage: float, max_leverage: float, entry_tag: Optional[str],
                  side: str, **kwargs) -> float:
-        """🧠 Smart leverage management system - Dynamic adjustment based on signal quality and market state"""
-
+        """Use a low, regime-specific leverage cap on closed candles only."""
         try:
-            # Get data
             dataframe = self.get_dataframe_with_indicators(pair, self.timeframe)
+            dataframe = self._closed_candles_as_of(dataframe, current_time)
             if dataframe.empty:
-                logger.warning(f"Leverage calculation failed, no data {pair}")
-                return float(min(2, int(max_leverage)))
+                return 1.0
 
-            # Get basic market data
-            current_data = dataframe.iloc[-1]
-            volatility = current_data.get('atr_p', 0.02)
-
-            # === 1. Enhanced market state analysis ===
-            market_regime_data = self._enhanced_market_regime_detection(dataframe)
-            regime = market_regime_data['regime']
-            regime_confidence = market_regime_data['confidence']
-            signals_advice = market_regime_data['signals_advice']
-
-            # === 2. Signal quality assessment ===
-            signal_quality_bonus = self._calculate_signal_quality_leverage_bonus(
-                entry_tag, current_data, regime, signals_advice
+            regime = self.regime_manager.classify_market_regime(dataframe)
+            profile = self.regime_manager.regime_configs.get(
+                regime, self.regime_manager.regime_configs['transition']
             )
+            leverage_cap = int(profile['leverage_range'][1])
+            atr_p = float(dataframe.iloc[-1].get('atr_p', 0.02))
+            if atr_p >= 0.04:
+                leverage_cap = 1
+            final_leverage = float(max(1, min(int(max_leverage), leverage_cap)))
 
-            # === 3. Base leverage calculation ===
-            # 🔧 Fix: Use actual market state instead of hardcoded 'sideways'
-            market_state = regime.lower() if regime else 'sideways'
-            base_leverage = self.calculate_leverage(market_state, volatility, pair, current_time)
-
-            # === 4. Market state adjustment ===
-            regime_multiplier = self._get_regime_leverage_multiplier(regime, regime_confidence)
-
-            # === 5. Signal type adjustment ===
-            signal_multiplier = self._get_signal_leverage_multiplier(entry_tag, signals_advice)
-
-            # === 6. Comprehensive calculation ===
-            calculated_leverage = (
-                base_leverage *
-                regime_multiplier *
-                signal_multiplier *
-                signal_quality_bonus
-            )
-
-            # === 7. Safety boundaries and limits ===
-            # Ensure not exceeding exchange limits
-            safe_leverage = min(calculated_leverage, max_leverage)
-
-            # Extreme volatility protection
-            if volatility > 0.08:  # Volatility above 8%, force low leverage
-                safe_leverage = min(safe_leverage, 3)
-            elif volatility > 0.05:  # Volatility above 5%, limit leverage
-                safe_leverage = min(safe_leverage, 8)
-
-            # Market state protection
-            if 'VOLATILE' in regime or regime_confidence < 0.3:
-                safe_leverage = min(safe_leverage, 8)
-
-            final_leverage = max(1, int(safe_leverage))  # Minimum 1x integer leverage
-
-            # === 🔧 Fix: Sync leverage data flow, ensure consistency with custom_stoploss ===
             if not hasattr(self, '_current_leverage'):
                 self._current_leverage = {}
             self._current_leverage[pair] = final_leverage
-
-            # === 8. Detailed logging ===
             self._log_message(
-                f"🎯 Smart leverage {pair} [{entry_tag}]: "
-                f"Base {base_leverage}x × "
-                f"State {regime_multiplier:.2f} × "
-                f"Signal {signal_multiplier:.2f} × "
-                f"Quality {signal_quality_bonus:.2f} = "
-                f"{calculated_leverage:.1f}x → {final_leverage}x | "
-                f"Market: {regime} ({regime_confidence:.1%})",
-                importance="summary"
+                f"Regime leverage {pair}: {regime}, ATR={atr_p:.2%}, cap={final_leverage:.0f}x",
+                importance="summary",
             )
-
-            return float(final_leverage)
-
-        except Exception as e:
-            logger.error(f"Leverage calculation failed {pair}: {e}")
-            return float(min(2, int(max_leverage)))  # Return safe integer leverage on error
+            return final_leverage
+        except Exception as exc:
+            logger.error(f"Regime leverage calculation failed {pair}: {exc}")
+            return 1.0
 
     def leverage_update_callback(self, trade: Trade, **kwargs):
         """Leverage update callback"""
